@@ -1,0 +1,252 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum UserRole {
+  STUDENT
+  TEACHER
+}
+
+model User {
+  id             String                 @id @default(cuid())
+  name           String
+  email          String                 @unique
+  passwordHash   String
+  role           UserRole               @default(STUDENT)
+  academicLevel  String                 @default("Undergraduate")
+  streakDays     Int                    @default(0)
+  lastActiveDate String?
+  createdAt      DateTime               @default(now())
+  updatedAt      DateTime               @updatedAt
+
+  savedBooks     SavedBook[]
+  sessions       ExperimentSession[]
+  results        ExperimentResult[]
+  quizAttempts   QuizAttempt[]
+  progress       UserProgress[]
+  achievements   UserAchievement[]
+  assignments    TeacherAssignment[]    @relation("TeacherCreated")
+  submissions    AssignmentSubmission[] @relation("StudentSubmitted")
+}
+
+model Subject {
+  id          String           @id @default(cuid())
+  slug        String           @unique
+  name        String           @unique
+  orderIndex  Int
+  description String
+  accentColor String
+  topics      Topic[]
+  books       SimulationBook[]
+}
+
+model Topic {
+  id            String          @id @default(cuid())
+  subjectId     String
+  slug          String          @unique
+  code          String
+  title         String
+  orderIndex    Int
+  difficulty    String
+  academicLevel String
+  subject       Subject         @relation(fields: [subjectId], references: [id], onDelete: Cascade)
+  book          SimulationBook?
+}
+
+model SimulationBook {
+  id               String              @id
+  simId            String              @unique
+  subjectId        String
+  topicId          String              @unique
+  title            String
+  subtitle         String
+  subjectName      String
+  topicName        String
+  shortDescription String
+  academicLevel    String
+  difficulty       String
+  durationMinutes  Int
+  simulationType   String
+  coverColor       String
+  spineColor       String
+  endpaperColor    String
+  learningLevel    Float               @default(4.8)
+  modulesCount     Int                 @default(6)
+  year             Int                 @default(2026)
+  keywordsJson     String
+
+  subject          Subject             @relation(fields: [subjectId], references: [id], onDelete: Cascade)
+  topic            Topic               @relation(fields: [topicId], references: [id], onDelete: Cascade)
+  content          LearningContent?
+  questions        QuizQuestion[]
+  savedBy          SavedBook[]
+  sessions         ExperimentSession[]
+  results          ExperimentResult[]
+  quizAttempts     QuizAttempt[]
+  progress         UserProgress[]
+  assignments      TeacherAssignment[]
+}
+
+model LearningContent {
+  id                   String         @id @default(cuid())
+  bookId               String         @unique
+  introduction         String
+  conceptExplanation   String
+  definitionsJson      String
+  formulaOrAlgorithm   String
+  variablesJson        String
+  units                String
+  workedExampleJson    String
+  realWorldAppsJson    String
+  commonMistakesJson   String
+  objectivesJson       String
+  guidedExperimentJson String
+  levelsJson           String
+  book                 SimulationBook @relation(fields: [bookId], references: [id], onDelete: Cascade)
+}
+
+model QuizQuestion {
+  id                   String         @id @default(cuid())
+  bookId               String
+  orderIndex           Int
+  questionType         String
+  prompt               String
+  optionsJson          String
+  correctIndex         Int
+  explanation          String
+  wrongExplanationsJson String
+  difficulty           String
+  book                 SimulationBook @relation(fields: [bookId], references: [id], onDelete: Cascade)
+
+  @@unique([bookId, orderIndex])
+}
+
+model SavedBook {
+  id           String         @id @default(cuid())
+  userId       String
+  bookId       String
+  isBookmarked Boolean        @default(true)
+  lastOpenedAt DateTime?
+  createdAt    DateTime       @default(now())
+  user         User           @relation(fields: [userId], references: [id], onDelete: Cascade)
+  book         SimulationBook @relation(fields: [bookId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, bookId])
+}
+
+model ExperimentSession {
+  id              String             @id @default(cuid())
+  userId          String
+  bookId          String
+  inputsJson      String
+  resultsJson     String
+  notes           String?
+  challengePassed Boolean            @default(false)
+  durationSec     Int                @default(0)
+  createdAt       DateTime           @default(now())
+  user            User               @relation(fields: [userId], references: [id], onDelete: Cascade)
+  book            SimulationBook     @relation(fields: [bookId], references: [id], onDelete: Cascade)
+  savedResults    ExperimentResult[]
+}
+
+model ExperimentResult {
+  id          String             @id @default(cuid())
+  sessionId   String?
+  userId      String
+  bookId      String
+  label       String
+  inputsJson  String
+  outputsJson String
+  score       Float?
+  createdAt   DateTime           @default(now())
+  session     ExperimentSession? @relation(fields: [sessionId], references: [id], onDelete: SetNull)
+  user        User               @relation(fields: [userId], references: [id], onDelete: Cascade)
+  book        SimulationBook     @relation(fields: [bookId], references: [id], onDelete: Cascade)
+}
+
+model QuizAttempt {
+  id             String         @id @default(cuid())
+  userId         String
+  bookId         String
+  score          Int
+  totalQuestions Int
+  answersJson    String
+  passed         Boolean
+  createdAt      DateTime       @default(now())
+  user           User           @relation(fields: [userId], references: [id], onDelete: Cascade)
+  book           SimulationBook @relation(fields: [bookId], references: [id], onDelete: Cascade)
+}
+
+model UserProgress {
+  id                 String         @id @default(cuid())
+  userId             String
+  bookId             String
+  viewedIntro        Boolean        @default(false)
+  ranSimulation      Boolean        @default(false)
+  experimentSaved    Boolean        @default(false)
+  challengeCompleted Boolean        @default(false)
+  bestQuizScore      Int            @default(0)
+  completionPct      Int            @default(0)
+  updatedAt          DateTime       @updatedAt
+  user               User           @relation(fields: [userId], references: [id], onDelete: Cascade)
+  book               SimulationBook @relation(fields: [bookId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, bookId])
+}
+
+model Achievement {
+  id          String            @id @default(cuid())
+  code        String            @unique
+  title       String
+  description String
+  icon        String
+  users       UserAchievement[]
+}
+
+model UserAchievement {
+  id            String      @id @default(cuid())
+  userId        String
+  achievementId String
+  unlockedAt    DateTime    @default(now())
+  user          User        @relation(fields: [userId], references: [id], onDelete: Cascade)
+  achievement   Achievement @relation(fields: [achievementId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, achievementId])
+}
+
+model TeacherAssignment {
+  id           String                 @id @default(cuid())
+  teacherId    String
+  shareCode    String                 @unique
+  title        String
+  description  String
+  bookId       String
+  targetLevel  String                 @default("Undergraduate")
+  dueDate      String?
+  instructions String
+  createdAt    DateTime               @default(now())
+  teacher      User                   @relation("TeacherCreated", fields: [teacherId], references: [id], onDelete: Cascade)
+  book         SimulationBook         @relation(fields: [bookId], references: [id], onDelete: Cascade)
+  submissions  AssignmentSubmission[]
+}
+
+model AssignmentSubmission {
+  id                    String            @id @default(cuid())
+  assignmentId          String
+  studentId             String
+  experimentSummaryJson String
+  quizScore             Int               @default(0)
+  reflection            String
+  status                String            @default("SUBMITTED")
+  teacherFeedback       String?
+  submittedAt           DateTime          @default(now())
+  assignment            TeacherAssignment @relation(fields: [assignmentId], references: [id], onDelete: Cascade)
+  student               User              @relation("StudentSubmitted", fields: [studentId], references: [id], onDelete: Cascade)
+
+  @@unique([assignmentId, studentId])
+}

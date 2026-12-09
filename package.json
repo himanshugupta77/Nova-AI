@@ -1,0 +1,24 @@
+{
+  "name": "nova-ai",
+  "version": "1.0.0",
+  "description": "NOVA AI — Multi-Subject Interactive 3D Simulation Book Platform",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "db:seed": "node prisma/seed.js",
+    "test": "node tests/gamification-engine.js && node tests/verify.js",
+    "audit:simulations": "node tools/build-simulation-audit.js"
+  },
+  "keywords": ["nova-ai", "simulations", "3d-books", "education"],
+  "author": "",
+  "license": "ISC",
+  "type": "commonjs",
+  "dependencies": {
+    "@prisma/client": "^7.10.1",
+    "dotenv": "^18.0.10",
+    "express": "^5.3.0",
+    "pg": "^8.23.1",
+    "prisma": "^8.0.0-rc.40",
+    "three": "^0.187.0"
+  }
+}
