@@ -91,13 +91,13 @@ function createApp() {
   app.use(express.json({ limit: '512kb' }));
 
   // Attach authenticated user if cookie present
-  app.use((req, _res, next) => {
+  app.use(async (req, _res, next) => {
     const cookies = parseCookies(req);
     const tok = verifyToken(cookies.nova_session);
     if (tok) {
-      const user = db.prepare(`SELECT u.id,u.name,u.email,u.role,u.academicLevel,
+      const user = (await db.prepare(`SELECT u.id,u.name,u.email,u.role,u.academicLevel,
         COALESCE(gp.currentStreak,0) AS streakDays,gp.lastActivityDate AS lastActiveDate
-        FROM users u LEFT JOIN gamification_profiles gp ON gp.userId=u.id WHERE u.id=?`).get(tok.sub);
+        FROM users u LEFT JOIN gamification_profiles gp ON gp.userId=u.id WHERE u.id=?`).get(tok.sub));
       if (user) req.user = user;
     }
     next();
@@ -126,24 +126,24 @@ function createApp() {
   }
 
   // ---- Health & Catalog APIs ----
-  app.get('/api/health', (_req, res) => {
-    const booksCount = db.prepare('SELECT COUNT(*) AS cnt FROM simulation_books').get().cnt;
-    const subjectsCount = db.prepare('SELECT COUNT(*) AS cnt FROM subjects').get().cnt;
+  app.get('/api/health', async (_req, res) => {
+    const booksCount = (await db.prepare('SELECT COUNT(*) AS cnt FROM simulation_books').get()).cnt;
+    const subjectsCount = (await db.prepare('SELECT COUNT(*) AS cnt FROM subjects').get()).cnt;
     res.json({
       ok: true,
-      db: 'sqlite',
+      db: process.env.TURSO_DATABASE_URL ? 'turso' : 'sqlite',
       booksCount,
       subjectsCount,
       geminiConfigured: Boolean(process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY.trim())
     });
   });
 
-  app.get('/api/subjects', (_req, res) => {
-    const subjects = db.prepare('SELECT id, slug, name, orderIndex, description, accentColor FROM subjects ORDER BY orderIndex ASC').all();
+  app.get('/api/subjects', async (_req, res) => {
+    const subjects = (await db.prepare('SELECT id, slug, name, orderIndex, description, accentColor FROM subjects ORDER BY orderIndex ASC').all());
     res.json({ subjects });
   });
 
-  app.get('/api/books', (req, res) => {
+  app.get('/api/books', async (req, res) => {
     const { subject = '', difficulty = '', level = '', q = '', page = '1', limit = '16' } = req.query;
     const clauses = [];
     const params = [];
@@ -160,20 +160,20 @@ function createApp() {
     const lim = Math.min(128, Math.max(1, parseInt(String(limit), 10) || 16));
     const offset = (pg - 1) * lim;
 
-    const total = db.prepare(`SELECT COUNT(*) AS cnt FROM simulation_books ${where}`).get(...params).cnt;
-    const rows = db.prepare(`
+    const total = (await db.prepare(`SELECT COUNT(*) AS cnt FROM simulation_books ${where}`).get(...params)).cnt;
+    const rows = (await db.prepare(`
       SELECT id, simId, code, title, topicName, shortDescription, subjectName, academicLevel, difficulty,
              durationMinutes, simulationType, coverColor, spineColor, endpaperColor, learningLevel, modulesCount, year
       FROM simulation_books ${where} ORDER BY rowid ASC LIMIT ? OFFSET ?
-    `).all(...params, lim, offset);
+    `).all(...params, lim, offset));
 
     res.json({ total, page: pg, limit: lim, books: rows });
   });
 
-  app.get('/api/books/:id', (req, res) => {
-    const row = db.prepare('SELECT * FROM simulation_books WHERE id = ? OR simId = ?').get(req.params.id, req.params.id);
+  app.get('/api/books/:id', async (req, res) => {
+    const row = (await db.prepare('SELECT * FROM simulation_books WHERE id = ? OR simId = ?').get(req.params.id, req.params.id));
     if (!row) return res.status(404).json({ error: 'Simulation book not found' });
-    const questions = db.prepare('SELECT * FROM quiz_questions WHERE bookId = ? ORDER BY orderIndex ASC').all(row.id)
+    const questions = (await db.prepare('SELECT * FROM quiz_questions WHERE bookId = ? ORDER BY orderIndex ASC').all(row.id))
       .map(q => ({ ...q, options: JSON.parse(q.optionsJson), wrongExplanations: JSON.parse(q.wrongExplanationsJson) }));
     res.json({
       book: {
@@ -186,7 +186,7 @@ function createApp() {
   });
 
   // ---- Auth APIs ----
-  app.post('/api/auth/register', (req, res) => {
+  app.post('/api/auth/register', async (req, res) => {
     const name = String(req.body?.name || '').trim();
     const email = String(req.body?.email || '').trim().toLowerCase();
     const password = String(req.body?.password || '');
@@ -194,31 +194,31 @@ function createApp() {
     if (name.length < 2 || !email.includes('@') || password.length < 6) {
       return res.status(400).json({ error: 'Valid name, email, and password (min 6 chars) are required.' });
     }
-    const existing = db.prepare('SELECT id FROM users WHERE email = ?').get(email);
+    const existing = (await db.prepare('SELECT id FROM users WHERE email = ?').get(email));
     if (existing) return res.status(409).json({ error: 'An account with that email already exists.' });
 
     const id = uid('usr');
     const now = new Date().toISOString();
-    db.prepare(`
+    (await db.prepare(`
       INSERT INTO users (id, name, email, passwordHash, role, streakDays, lastActiveDate, createdAt)
       VALUES (?, ?, ?, ?, ?, 0, NULL, ?)
-    `).run(id, name, email, hashPassword(password), role, now);
+    `).run(id, name, email, hashPassword(password), role, now));
 
-    gamification.ensureProfile(db, id, name);
+    (await gamification.ensureProfile(db, id, name));
 
     const user = { id, name, email, role, academicLevel: 'Undergraduate', streakDays: 0 };
     setSessionCookie(res, user);
     res.status(201).json({ user });
   });
 
-  app.post('/api/auth/login', (req, res) => {
+  app.post('/api/auth/login', async (req, res) => {
     const email = String(req.body?.email || '').trim().toLowerCase();
     const password = String(req.body?.password || '');
-    const row = db.prepare('SELECT * FROM users WHERE email = ?').get(email);
+    const row = (await db.prepare('SELECT * FROM users WHERE email = ?').get(email));
     if (!row || !verifyPassword(password, row.passwordHash)) {
       return res.status(401).json({ error: 'Invalid email or password.' });
     }
-    const profile = gamification.ensureProfile(db, row.id, row.name);
+    const profile = (await gamification.ensureProfile(db, row.id, row.name));
     const streakDays = profile.currentStreak;
     const user = { id: row.id, name: row.name, email: row.email, role: row.role, academicLevel: row.academicLevel, streakDays };
     setSessionCookie(res, user);
@@ -235,11 +235,11 @@ function createApp() {
   });
 
   // ---- Learning Shelf, Progress, Experiments & Quizzes ----
-  app.get('/api/dashboard', requireAuth, (req, res) => {
+  app.get('/api/dashboard', requireAuth, async (req, res) => {
     const uidUser = req.user.id;
-    const shelfBookIds = db.prepare('SELECT bookId FROM saved_books WHERE userId = ? ORDER BY createdAt DESC').all(uidUser).map(r => r.bookId);
-    const progress = db.prepare('SELECT bookId, viewedIntro, ranSimulation, experimentSaved, challengeCompleted, quizPassed, bestQuizScore, completionPct FROM user_progress WHERE userId = ?')
-      .all(uidUser).map(p => ({
+    const shelfBookIds = (await db.prepare('SELECT bookId FROM saved_books WHERE userId = ? ORDER BY createdAt DESC').all(uidUser)).map(r => r.bookId);
+    const progress = (await db.prepare('SELECT bookId, viewedIntro, ranSimulation, experimentSaved, challengeCompleted, quizPassed, bestQuizScore, completionPct FROM user_progress WHERE userId = ?')
+      .all(uidUser)).map(p => ({
         ...p,
         viewedIntro: !!p.viewedIntro,
         ranSimulation: !!p.ranSimulation,
@@ -247,108 +247,108 @@ function createApp() {
         challengeCompleted: !!p.challengeCompleted,
         quizPassed: !!p.quizPassed
       }));
-    const experiments = db.prepare('SELECT * FROM experiment_results WHERE userId = ? ORDER BY timestamp DESC LIMIT 50')
-      .all(uidUser).map(e => ({
+    const experiments = (await db.prepare('SELECT * FROM experiment_results WHERE userId = ? ORDER BY timestamp DESC LIMIT 50')
+      .all(uidUser)).map(e => ({
         id: e.id, bookId: e.bookId, title: e.title, subjectName: e.subjectName,
         inputs: JSON.parse(e.inputsJson), metrics: JSON.parse(e.metricsJson),
         challengePassed: !!e.challengePassed, timestamp: e.timestamp
       }));
-    const quizzes = db.prepare('SELECT * FROM quiz_attempts WHERE userId = ? ORDER BY timestamp DESC LIMIT 50')
-      .all(uidUser).map(q => ({
+    const quizzes = (await db.prepare('SELECT * FROM quiz_attempts WHERE userId = ? ORDER BY timestamp DESC LIMIT 50')
+      .all(uidUser)).map(q => ({
         id: q.id, bookId: q.bookId, title: q.title, subjectName: q.subjectName,
         score: q.score, totalQuestions: q.totalQuestions, answers: JSON.parse(q.answersJson),
         passed: !!q.passed, timestamp: q.timestamp
       }));
-    const achievements = db.prepare(`
+    const achievements = (await db.prepare(`
       SELECT a.code, a.title, a.description, ua.unlockedAt
       FROM user_achievements ua JOIN achievements a ON a.id = ua.achievementId
       WHERE ua.userId = ?
-    `).all(uidUser);
-    const joinedAssignments = db.prepare(`
+    `).all(uidUser));
+    const joinedAssignments = (await db.prepare(`
       SELECT ta.id, ta.joinCode, ta.bookId, ta.title, ta.instructions, s.status, s.grade, s.teacherFeedback
       FROM assignment_submissions s JOIN teacher_assignments ta ON ta.id = s.assignmentId
       WHERE s.studentId = ? ORDER BY s.updatedAt DESC
-    `).all(uidUser);
+    `).all(uidUser));
 
     res.json({
       shelfBookIds, progress, experiments, quizzes, achievements, joinedAssignments,
       streakDays: req.user.streakDays || 0,
-      gamification: gamification.buildDashboard(db, uidUser)
+      gamification: (await gamification.buildDashboard(db, uidUser))
     });
   });
 
-  app.get('/api/gamification/dashboard', requireStudent, (req, res) => {
-    res.json({ dashboard: gamification.buildDashboard(db, req.user.id) });
+  app.get('/api/gamification/dashboard', requireStudent, async (req, res) => {
+    res.json({ dashboard: (await gamification.buildDashboard(db, req.user.id)) });
   });
 
-  app.get('/api/leaderboard', requireStudent, (req, res) => {
-    try { res.json(gamification.leaderboard(db, req.user.id, req.query)); }
+  app.get('/api/leaderboard', requireStudent, async (req, res) => {
+    try { res.json((await gamification.leaderboard(db, req.user.id, req.query))); }
     catch (error) { res.status(error.status || 400).json({ error: error.message }); }
   });
 
-  app.get('/api/leaderboard/history', requireStudent, (req, res) => {
-    res.json({ weeks: gamification.weeklyHistory(db, req.user.id, req.query.weeks) });
+  app.get('/api/leaderboard/history', requireStudent, async (req, res) => {
+    res.json({ weeks: (await gamification.weeklyHistory(db, req.user.id, req.query.weeks)) });
   });
 
-  app.post('/api/gamification/preferences', requireStudent, (req, res) => {
-    try { res.json({ preferences: gamification.setPreferences(db, req.user.id, req.body || {}) }); }
+  app.post('/api/gamification/preferences', requireStudent, async (req, res) => {
+    try { res.json({ preferences: (await gamification.setPreferences(db, req.user.id, req.body || {})) }); }
     catch (error) { res.status(error.status || 400).json({ error: error.message }); }
   });
 
-  app.get('/api/gamification/notifications', requireStudent, (req, res) => {
+  app.get('/api/gamification/notifications', requireStudent, async (req, res) => {
     const limit = Math.max(1, Math.min(50, Number.parseInt(req.query.limit, 10) || 20));
-    const notifications = db.prepare(`SELECT id,type,title,body,payloadJson,createdAt,readAt FROM gamification_notifications
-      WHERE userId=? ORDER BY createdAt DESC LIMIT ?`).all(req.user.id, limit)
+    const notifications = (await db.prepare(`SELECT id,type,title,body,payloadJson,createdAt,readAt FROM gamification_notifications
+      WHERE userId=? ORDER BY createdAt DESC LIMIT ?`).all(req.user.id, limit))
       .map(item => ({ ...item, payload: JSON.parse(item.payloadJson) }));
     res.json({ notifications });
   });
 
-  app.post('/api/gamification/notifications/read', requireStudent, (req, res) => {
+  app.post('/api/gamification/notifications/read', requireStudent, async (req, res) => {
     const ids = Array.isArray(req.body?.ids) ? req.body.ids.map(String).slice(0, 50) : [];
     const now = new Date().toISOString();
     if (ids.length) {
       const marks = ids.map(() => '?').join(',');
-      db.prepare(`UPDATE gamification_notifications SET readAt=? WHERE userId=? AND id IN (${marks})`).run(now, req.user.id, ...ids);
+      (await db.prepare(`UPDATE gamification_notifications SET readAt=? WHERE userId=? AND id IN (${marks})`).run(now, req.user.id, ...ids));
     } else {
-      db.prepare('UPDATE gamification_notifications SET readAt=? WHERE userId=? AND readAt IS NULL').run(now, req.user.id);
+      (await db.prepare('UPDATE gamification_notifications SET readAt=? WHERE userId=? AND readAt IS NULL').run(now, req.user.id));
     }
     res.json({ ok: true });
   });
 
-  app.post('/api/objectives/complete', requireStudent, (req, res) => {
+  app.post('/api/objectives/complete', requireStudent, async (req, res) => {
     const book = catalog.getById(req.body?.bookId);
     if (!book) return res.status(404).json({ error: 'Unknown bookId' });
     const index = Number(req.body?.objectiveIndex);
-    try { res.json(gamification.completeObjective(db, req.user.id, book, index)); }
+    try { res.json((await gamification.completeObjective(db, req.user.id, book, index))); }
     catch (error) { res.status(error.status || 400).json({ error: error.message }); }
   });
 
-  app.post('/api/shelf', requireAuth, (req, res) => {
+  app.post('/api/shelf', requireAuth, async (req, res) => {
     const bookId = String(req.body?.bookId || '');
     if (!catalog.getById(bookId)) return res.status(404).json({ error: 'Unknown bookId' });
-    db.prepare('INSERT OR IGNORE INTO saved_books (id, userId, bookId, createdAt) VALUES (?, ?, ?, ?)').run(uid('sb'), req.user.id, bookId, new Date().toISOString());
+    (await db.prepare('INSERT OR IGNORE INTO saved_books (id, userId, bookId, createdAt) VALUES (?, ?, ?, ?)').run(uid('sb'), req.user.id, bookId, new Date().toISOString()));
     res.json({ ok: true });
   });
 
-  app.delete('/api/shelf/:bookId', requireAuth, (req, res) => {
-    db.prepare('DELETE FROM saved_books WHERE userId = ? AND bookId = ?').run(req.user.id, req.params.bookId);
+  app.delete('/api/shelf/:bookId', requireAuth, async (req, res) => {
+    (await db.prepare('DELETE FROM saved_books WHERE userId = ? AND bookId = ?').run(req.user.id, req.params.bookId));
     res.json({ ok: true });
   });
 
-  app.post('/api/shelf/sync', requireAuth, (req, res) => {
+  app.post('/api/shelf/sync', requireAuth, async (req, res) => {
     const ids = Array.isArray(req.body?.bookIds) ? req.body.bookIds : [];
     const ins = db.prepare('INSERT OR IGNORE INTO saved_books (id, userId, bookId, createdAt) VALUES (?, ?, ?, ?)');
     const now = new Date().toISOString();
-    ids.forEach(id => {
-      if (catalog.getById(id)) ins.run(uid('sb'), req.user.id, id, now);
-    });
+    for (const id of ids) {
+      if (catalog.getById(id)) await ins.run(uid('sb'), req.user.id, id, now);
+    }
     res.json({ ok: true });
   });
 
-  app.post('/api/progress', requireAuth, (req, res) => {
+  app.post('/api/progress', requireAuth, async (req, res) => {
     const bookId = String(req.body?.bookId || '');
     if (!catalog.getById(bookId)) return res.status(404).json({ error: 'Unknown bookId' });
-    const cur = db.prepare('SELECT * FROM user_progress WHERE userId = ? AND bookId = ?').get(req.user.id, bookId);
+    const cur = (await db.prepare('SELECT * FROM user_progress WHERE userId = ? AND bookId = ?').get(req.user.id, bookId));
     const viewedIntro = cur?.viewedIntro || req.body?.viewedIntro ? 1 : 0;
     const ranSimulation = cur?.ranSimulation || req.body?.ranSimulation ? 1 : 0;
     const experimentSaved = cur?.experimentSaved || req.body?.experimentSaved ? 1 : 0;
@@ -358,36 +358,36 @@ function createApp() {
     const now = new Date().toISOString();
 
     if (cur) {
-      db.prepare(`
+      (await db.prepare(`
         UPDATE user_progress
         SET viewedIntro=?, ranSimulation=?, experimentSaved=?, challengeCompleted=?, quizPassed=?, completionPct=?, updatedAt=?
         WHERE id=?
-      `).run(viewedIntro, ranSimulation, experimentSaved, challengeCompleted, quizPassed, pct, now, cur.id);
+      `).run(viewedIntro, ranSimulation, experimentSaved, challengeCompleted, quizPassed, pct, now, cur.id));
     } else {
-      db.prepare(`
+      (await db.prepare(`
         INSERT INTO user_progress (id, userId, bookId, viewedIntro, ranSimulation, experimentSaved, challengeCompleted, quizPassed, completionPct, updatedAt)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(uid('prg'), req.user.id, bookId, viewedIntro, ranSimulation, experimentSaved, challengeCompleted, quizPassed, pct, now);
+      `).run(uid('prg'), req.user.id, bookId, viewedIntro, ranSimulation, experimentSaved, challengeCompleted, quizPassed, pct, now));
     }
     res.json({ ok: true, completionPct: pct });
   });
 
-  app.post('/api/experiments', requireAuth, (req, res) => {
+  app.post('/api/experiments', requireAuth, async (req, res) => {
     const book = catalog.getById(req.body?.bookId);
     if (!book) return res.status(404).json({ error: 'Unknown bookId' });
     if (req.user.role !== 'STUDENT') {
       const id = req.body?.id && String(req.body.id).startsWith('exp_') ? String(req.body.id) : uid('exp');
       const now = new Date().toISOString();
-      db.prepare(`INSERT OR REPLACE INTO experiment_results (id,userId,bookId,title,subjectName,inputsJson,metricsJson,challengePassed,timestamp)
+      (await db.prepare(`INSERT OR REPLACE INTO experiment_results (id,userId,bookId,title,subjectName,inputsJson,metricsJson,challengePassed,timestamp)
         VALUES (?,?,?,?,?,?,?,?,?)`).run(id, req.user.id, book.id, book.title, book.subjectName,
-        JSON.stringify(req.body?.inputs || {}), JSON.stringify(req.body?.metrics || []), req.body?.challengePassed ? 1 : 0, now);
+        JSON.stringify(req.body?.inputs || {}), JSON.stringify(req.body?.metrics || []), req.body?.challengePassed ? 1 : 0, now));
       return res.status(201).json({ id });
     }
-    try { res.status(201).json(gamification.completeExperiment(db, req.user.id, book, req.body || {})); }
+    try { res.status(201).json((await gamification.completeExperiment(db, req.user.id, book, req.body || {}))); }
     catch (error) { res.status(error.status || 400).json({ error: error.message }); }
   });
 
-  app.post('/api/quizzes/attempt', requireAuth, (req, res) => {
+  app.post('/api/quizzes/attempt', requireAuth, async (req, res) => {
     const book = catalog.getById(req.body?.bookId);
     if (!book) return res.status(404).json({ error: 'Unknown bookId' });
     const submitted = req.body?.answers;
@@ -402,11 +402,11 @@ function createApp() {
       const passed = totalQuestions > 0 && score / totalQuestions >= 0.6;
       const id = uid('qz');
       const now = new Date().toISOString();
-      db.prepare(`INSERT INTO quiz_attempts (id,userId,bookId,title,subjectName,score,totalQuestions,answersJson,passed,timestamp)
-        VALUES (?,?,?,?,?,?,?,?,?,?)`).run(id, req.user.id, book.id, book.title, book.subjectName, score, totalQuestions, JSON.stringify(answers), passed ? 1 : 0, now);
+      (await db.prepare(`INSERT INTO quiz_attempts (id,userId,bookId,title,subjectName,score,totalQuestions,answersJson,passed,timestamp)
+        VALUES (?,?,?,?,?,?,?,?,?,?)`).run(id, req.user.id, book.id, book.title, book.subjectName, score, totalQuestions, JSON.stringify(answers), passed ? 1 : 0, now));
       return res.status(201).json({ id, score, totalQuestions, passed, rewards: [], unlocked: [] });
     }
-    try { res.status(201).json(gamification.completeQuiz(db, req.user.id, book, answers)); }
+    try { res.status(201).json((await gamification.completeQuiz(db, req.user.id, book, answers))); }
     catch (error) { res.status(error.status || 400).json({ error: error.message }); }
   });
 
@@ -421,7 +421,7 @@ function createApp() {
   });
 
   // ---- Teacher & Student Assignment APIs ----
-  app.post('/api/teacher/assignments', requireTeacher, (req, res) => {
+  app.post('/api/teacher/assignments', requireTeacher, async (req, res) => {
     const book = catalog.getById(req.body?.bookId);
     const title = String(req.body?.title || '').trim();
     const instructions = String(req.body?.instructions || '').trim();
@@ -432,67 +432,67 @@ function createApp() {
     const joinCode = `${prefix}${crypto.randomBytes(2).toString('hex').toUpperCase()}`.slice(0, 6);
     const id = uid('asg');
     const now = new Date().toISOString();
-    db.prepare(`
+    (await db.prepare(`
       INSERT INTO teacher_assignments (id, teacherId, joinCode, bookId, title, instructions, createdAt)
       VALUES (?, ?, ?, ?, ?, ?, ?)
-    `).run(id, req.user.id, joinCode, book.id, title, instructions, now);
+    `).run(id, req.user.id, joinCode, book.id, title, instructions, now));
     res.status(201).json({ assignment: { id, teacherId: req.user.id, joinCode, bookId: book.id, title, instructions, createdAt: now, submissions: [] } });
   });
 
-  app.get('/api/teacher/assignments', requireTeacher, (req, res) => {
-    const list = db.prepare('SELECT * FROM teacher_assignments WHERE teacherId = ? ORDER BY createdAt DESC').all(req.user.id);
+  app.get('/api/teacher/assignments', requireTeacher, async (req, res) => {
+    const list = (await db.prepare('SELECT * FROM teacher_assignments WHERE teacherId = ? ORDER BY createdAt DESC').all(req.user.id));
     const subStmt = db.prepare(`
       SELECT s.*, u.name AS studentName, u.email AS studentEmail
       FROM assignment_submissions s JOIN users u ON u.id = s.studentId
       WHERE s.assignmentId = ? ORDER BY s.updatedAt DESC
     `);
-    const assignments = list.map(a => ({ ...a, submissions: subStmt.all(a.id) }));
+    const assignments = await Promise.all(list.map(async a => ({ ...a, submissions: await subStmt.all(a.id) })));
     res.json({ assignments });
   });
 
-  app.post('/api/teacher/submissions/:id/feedback', requireTeacher, (req, res) => {
-    const sub = db.prepare(`
+  app.post('/api/teacher/submissions/:id/feedback', requireTeacher, async (req, res) => {
+    const sub = (await db.prepare(`
       SELECT s.id, ta.teacherId FROM assignment_submissions s
       JOIN teacher_assignments ta ON ta.id = s.assignmentId
       WHERE s.id = ?
-    `).get(req.params.id);
+    `).get(req.params.id));
     if (!sub) return res.status(404).json({ error: 'Submission not found' });
     if (sub.teacherId !== req.user.id) return res.status(403).json({ error: 'Not authorized for this assignment' });
     const grade = String(req.body?.grade || '').trim();
     const feedback = String(req.body?.feedback || '').trim();
-    db.prepare('UPDATE assignment_submissions SET grade=?, teacherFeedback=?, status=?, updatedAt=? WHERE id=?')
-      .run(grade, feedback, 'GRADED', new Date().toISOString(), sub.id);
+    (await db.prepare('UPDATE assignment_submissions SET grade=?, teacherFeedback=?, status=?, updatedAt=? WHERE id=?')
+      .run(grade, feedback, 'GRADED', new Date().toISOString(), sub.id));
     res.json({ ok: true });
   });
 
-  app.get('/api/student/assignments', requireAuth, (req, res) => {
-    const rows = db.prepare(`
+  app.get('/api/student/assignments', requireAuth, async (req, res) => {
+    const rows = (await db.prepare(`
       SELECT ta.id, ta.joinCode, ta.bookId, ta.title, ta.instructions, s.status, s.grade, s.teacherFeedback, s.quizScore, s.notes
       FROM assignment_submissions s JOIN teacher_assignments ta ON ta.id = s.assignmentId
       WHERE s.studentId = ? ORDER BY s.updatedAt DESC
-    `).all(req.user.id);
+    `).all(req.user.id));
     res.json({ assignments: rows });
   });
 
-  app.post('/api/student/assignments/join', requireAuth, (req, res) => {
+  app.post('/api/student/assignments/join', requireAuth, async (req, res) => {
     const code = String(req.body?.joinCode || '').trim().toUpperCase();
-    const assign = db.prepare('SELECT * FROM teacher_assignments WHERE joinCode = ?').get(code);
+    const assign = (await db.prepare('SELECT * FROM teacher_assignments WHERE joinCode = ?').get(code));
     if (!assign) return res.status(404).json({ error: `No assignment found for join code "${code}".` });
-    db.prepare(`
+    (await db.prepare(`
       INSERT OR IGNORE INTO assignment_submissions (id, assignmentId, studentId, status, updatedAt)
       VALUES (?, ?, ?, 'JOINED', ?)
-    `).run(uid('sub'), assign.id, req.user.id, new Date().toISOString());
+    `).run(uid('sub'), assign.id, req.user.id, new Date().toISOString()));
     res.json({ ok: true, assignment: assign });
   });
 
-  app.post('/api/student/assignments/:id/submit', requireAuth, (req, res) => {
-    const sub = db.prepare('SELECT * FROM assignment_submissions WHERE assignmentId = ? AND studentId = ?').get(req.params.id, req.user.id);
+  app.post('/api/student/assignments/:id/submit', requireAuth, async (req, res) => {
+    const sub = (await db.prepare('SELECT * FROM assignment_submissions WHERE assignmentId = ? AND studentId = ?').get(req.params.id, req.user.id));
     if (!sub) return res.status(404).json({ error: 'Join this assignment before submitting.' });
     const notes = String(req.body?.notes || '').trim();
     const quizScore = req.body?.quizScore ? String(req.body.quizScore) : null;
     const experimentId = req.body?.experimentId ? String(req.body.experimentId) : null;
-    db.prepare('UPDATE assignment_submissions SET notes=?, quizScore=?, experimentId=?, status=?, updatedAt=? WHERE id=?')
-      .run(notes, quizScore, experimentId, 'SUBMITTED', new Date().toISOString(), sub.id);
+    (await db.prepare('UPDATE assignment_submissions SET notes=?, quizScore=?, experimentId=?, status=?, updatedAt=? WHERE id=?')
+      .run(notes, quizScore, experimentId, 'SUBMITTED', new Date().toISOString(), sub.id));
     res.json({ ok: true });
   });
 
@@ -508,11 +508,13 @@ function createApp() {
   return app;
 }
 
+const app = createApp();
+
 if (require.main === module) {
-  const app = createApp();
   app.listen(PORT, HOST, () => {
     console.log(`NOVA AI simulation platform running at http://${HOST}:${PORT}`);
   });
 }
 
-module.exports = { createApp };
+module.exports = app;
+module.exports.createApp = createApp;

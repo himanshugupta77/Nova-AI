@@ -64,25 +64,17 @@ function uid(prefix) {
   return `${prefix}_${crypto.randomBytes(8).toString('hex')}`;
 }
 
-function transaction(db, fn) {
-  db.exec('BEGIN IMMEDIATE');
-  try {
-    const result = fn();
-    db.exec('COMMIT');
-    return result;
-  } catch (error) {
-    try { db.exec('ROLLBACK'); } catch {}
-    throw error;
-  }
+async function transaction(db, fn) {
+  return db.transaction(fn);
 }
 
-function ensureColumn(db, table, name, definition) {
-  const columns = db.prepare(`PRAGMA table_info(${table})`).all();
-  if (!columns.some(column => column.name === name)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${definition}`);
+async function ensureColumn(db, table, name, definition) {
+  const columns = await db.prepare(`PRAGMA table_info(${table})`).all();
+  if (!columns.some(column => column.name === name)) await db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${definition}`);
 }
 
-function bootstrap(db) {
-  db.exec(`
+async function bootstrap(db) {
+  await db.exec(`
     CREATE TABLE IF NOT EXISTS gamification_profiles (
       userId TEXT PRIMARY KEY,
       xpTotal INTEGER NOT NULL DEFAULT 0,
@@ -170,37 +162,37 @@ function bootstrap(db) {
       FOREIGN KEY(userId) REFERENCES users(id) ON DELETE CASCADE
     );
   `);
-  ensureColumn(db, 'achievements', 'category', "TEXT NOT NULL DEFAULT 'learning'");
-  ensureColumn(db, 'achievements', 'icon', "TEXT NOT NULL DEFAULT '✦'");
-  ensureColumn(db, 'achievements', 'xpReward', 'INTEGER NOT NULL DEFAULT 0');
-  ensureColumn(db, 'achievements', 'thresholdJson', "TEXT NOT NULL DEFAULT '{}'");
+  await ensureColumn(db, 'achievements', 'category', "TEXT NOT NULL DEFAULT 'learning'");
+  await ensureColumn(db, 'achievements', 'icon', "TEXT NOT NULL DEFAULT '✦'");
+  await ensureColumn(db, 'achievements', 'xpReward', 'INTEGER NOT NULL DEFAULT 0');
+  await ensureColumn(db, 'achievements', 'thresholdJson', "TEXT NOT NULL DEFAULT '{}'");
 
   const now = new Date().toISOString();
-  db.prepare(`
+  (await db.prepare(`
     INSERT OR IGNORE INTO gamification_profiles (userId, xpTotal, currentStreak, longestStreak, publicName, createdAt, updatedAt)
     SELECT id, 0, 0, 0, 'Learner-' || upper(substr(hex(randomblob(4)),1,6)), ?, ? FROM users
-  `).run(now, now);
+  `).run(now, now));
   const ins = db.prepare(`
     INSERT OR IGNORE INTO achievements (id, code, title, description, category, icon, xpReward, thresholdJson)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
   `);
   for (const achievement of ACHIEVEMENTS) {
-    ins.run(`ach_${achievement.code}`, achievement.code, achievement.title, achievement.description,
+    await ins.run(`ach_${achievement.code}`, achievement.code, achievement.title, achievement.description,
       achievement.category, achievement.icon, achievement.xpReward,
       JSON.stringify({ metric: achievement.metric, target: achievement.target }));
-    db.prepare(`UPDATE achievements SET title=?, description=?, category=?, icon=?, xpReward=?, thresholdJson=? WHERE code=?`)
+    await db.prepare(`UPDATE achievements SET title=?, description=?, category=?, icon=?, xpReward=?, thresholdJson=? WHERE code=?`)
       .run(achievement.title, achievement.description, achievement.category, achievement.icon, achievement.xpReward,
         JSON.stringify({ metric: achievement.metric, target: achievement.target }), achievement.code);
   }
 }
 
-function ensureProfile(db, userId, name = '') {
+async function ensureProfile(db, userId, name = '') {
   const now = new Date().toISOString();
   const publicAlias = `Learner-${String(userId).replace(/[^a-z0-9]/gi, '').slice(-4).toUpperCase() || crypto.randomBytes(3).toString('hex').toUpperCase()}`;
-  db.prepare(`INSERT OR IGNORE INTO gamification_profiles (userId, publicName, createdAt, updatedAt) VALUES (?, ?, ?, ?)`)
-    .run(userId, publicAlias, now, now);
-  db.prepare(`UPDATE gamification_profiles SET publicName=COALESCE(publicName, ?), updatedAt=? WHERE userId=?`).run(publicAlias, now, userId);
-  return db.prepare('SELECT * FROM gamification_profiles WHERE userId=?').get(userId);
+  (await db.prepare(`INSERT OR IGNORE INTO gamification_profiles (userId, publicName, createdAt, updatedAt) VALUES (?, ?, ?, ?)`)
+    .run(userId, publicAlias, now, now));
+  (await db.prepare(`UPDATE gamification_profiles SET publicName=COALESCE(publicName, ?), updatedAt=? WHERE userId=?`).run(publicAlias, now, userId));
+  return (await db.prepare('SELECT * FROM gamification_profiles WHERE userId=?').get(userId));
 }
 
 function validTimeZone(value) {
@@ -248,40 +240,40 @@ function levelForXp(xp) {
   return { ...current, nextXp: next?.xp ?? current.xp, nextTitle: next?.title || null, progress };
 }
 
-function insertNotification(db, userId, eventKey, type, title, body, payload = {}) {
-  const profile = db.prepare('SELECT notificationsEnabled FROM gamification_profiles WHERE userId=?').get(userId);
+async function insertNotification(db, userId, eventKey, type, title, body, payload = {}) {
+  const profile = (await db.prepare('SELECT notificationsEnabled FROM gamification_profiles WHERE userId=?').get(userId));
   if (!profile?.notificationsEnabled) return;
-  db.prepare(`INSERT OR IGNORE INTO gamification_notifications (id,userId,eventKey,type,title,body,payloadJson,createdAt)
-    VALUES (?,?,?,?,?,?,?,?)`).run(uid('ntf'), userId, eventKey, type, title, body, JSON.stringify(payload), new Date().toISOString());
+  (await db.prepare(`INSERT OR IGNORE INTO gamification_notifications (id,userId,eventKey,type,title,body,payloadJson,createdAt)
+    VALUES (?,?,?,?,?,?,?,?)`).run(uid('ntf'), userId, eventKey, type, title, body, JSON.stringify(payload), new Date().toISOString()));
 }
 
-function grantXp(db, userId, { eventKey, sourceType, sourceId = null, subjectName = null, xp, reason }) {
+async function grantXp(db, userId, { eventKey, sourceType, sourceId = null, subjectName = null, xp, reason }) {
   if (!Number.isInteger(xp) || xp <= 0) return null;
   const now = new Date();
-  const before = ensureProfile(db, userId);
+  const before = (await ensureProfile(db, userId));
   const beforeLevel = levelForXp(before.xpTotal);
-  const result = db.prepare(`INSERT OR IGNORE INTO xp_ledger (id,userId,eventKey,sourceType,sourceId,subjectName,xp,reason,weekStart,createdAt)
-    VALUES (?,?,?,?,?,?,?,?,?,?)`).run(uid('xp'), userId, eventKey, sourceType, sourceId, subjectName, xp, reason, weekStart(now), now.toISOString());
+  const result = (await db.prepare(`INSERT OR IGNORE INTO xp_ledger (id,userId,eventKey,sourceType,sourceId,subjectName,xp,reason,weekStart,createdAt)
+    VALUES (?,?,?,?,?,?,?,?,?,?)`).run(uid('xp'), userId, eventKey, sourceType, sourceId, subjectName, xp, reason, weekStart(now), now.toISOString()));
   if (!result.changes) return null;
-  db.prepare('UPDATE gamification_profiles SET xpTotal=xpTotal+?, updatedAt=? WHERE userId=?').run(xp, now.toISOString(), userId);
-  const after = db.prepare('SELECT xpTotal FROM gamification_profiles WHERE userId=?').get(userId);
+  (await db.prepare('UPDATE gamification_profiles SET xpTotal=xpTotal+?, updatedAt=? WHERE userId=?').run(xp, now.toISOString(), userId));
+  const after = (await db.prepare('SELECT xpTotal FROM gamification_profiles WHERE userId=?').get(userId));
   const afterLevel = levelForXp(after.xpTotal);
-  insertNotification(db, userId, `xp:${eventKey}`, 'xp', `+${xp} XP`, reason, { xp, sourceType, sourceId });
+  (await insertNotification(db, userId, `xp:${eventKey}`, 'xp', `+${xp} XP`, reason, { xp, sourceType, sourceId }));
   const reward = { eventKey, xp, reason, totalXp: after.xpTotal, level: afterLevel.level, rankTitle: afterLevel.title };
   if (afterLevel.level > beforeLevel.level) {
     reward.levelUp = { from: beforeLevel.level, to: afterLevel.level, title: afterLevel.title };
-    insertNotification(db, userId, `level:${afterLevel.level}`, 'level', `Level ${afterLevel.level} reached`, `You are now a NOVA ${afterLevel.title}.`, reward.levelUp);
+    (await insertNotification(db, userId, `level:${afterLevel.level}`, 'level', `Level ${afterLevel.level} reached`, `You are now a NOVA ${afterLevel.title}.`, reward.levelUp));
   }
   return reward;
 }
 
-function recordActivity(db, userId, { eventKey, activityType, bookId = null, subjectName = null }) {
-  const profile = ensureProfile(db, userId);
+async function recordActivity(db, userId, { eventKey, activityType, bookId = null, subjectName = null }) {
+  const profile = (await ensureProfile(db, userId));
   const now = new Date();
   const today = localDate(now, profile.timezone);
-  const inserted = db.prepare(`INSERT OR IGNORE INTO learning_activities
+  const inserted = (await db.prepare(`INSERT OR IGNORE INTO learning_activities
     (id,userId,eventKey,activityType,bookId,subjectName,localDate,createdAt) VALUES (?,?,?,?,?,?,?,?)`)
-    .run(uid('act'), userId, eventKey, activityType, bookId, subjectName, today, now.toISOString());
+    .run(uid('act'), userId, eventKey, activityType, bookId, subjectName, today, now.toISOString()));
   if (!inserted.changes) return { inserted: false, localDate: today, currentStreak: profile.currentStreak, goal: null, rewards: [] };
 
   const previousDate = profile.lastQualifiedAt ? localDate(new Date(profile.lastQualifiedAt), profile.timezone) : null;
@@ -289,39 +281,39 @@ function recordActivity(db, userId, { eventKey, activityType, bookId = null, sub
   if (!previousDate) current = 1;
   else if (previousDate !== today) current = dateDiff(previousDate, today) === 1 ? current + 1 : 1;
   const longest = Math.max(profile.longestStreak, current);
-  db.prepare(`UPDATE gamification_profiles SET currentStreak=?, longestStreak=?, lastActivityDate=?, lastQualifiedAt=?, updatedAt=? WHERE userId=?`)
-    .run(current, longest, today, now.toISOString(), now.toISOString(), userId);
-  db.prepare('UPDATE users SET streakDays=?, lastActiveDate=? WHERE id=?').run(current, today, userId);
+  (await db.prepare(`UPDATE gamification_profiles SET currentStreak=?, longestStreak=?, lastActivityDate=?, lastQualifiedAt=?, updatedAt=? WHERE userId=?`)
+    .run(current, longest, today, now.toISOString(), now.toISOString(), userId));
+  (await db.prepare('UPDATE users SET streakDays=?, lastActiveDate=? WHERE id=?').run(current, today, userId));
 
-  const progress = db.prepare('SELECT COUNT(*) AS count FROM learning_activities WHERE userId=? AND localDate=?').get(userId, today).count;
-  db.prepare(`INSERT OR IGNORE INTO daily_learning_goals (userId,localDate,target,progress) VALUES (?,?,?,?)`)
-    .run(userId, today, DAILY_GOAL_TARGET, progress);
-  const goal = db.prepare('SELECT * FROM daily_learning_goals WHERE userId=? AND localDate=?').get(userId, today);
+  const progress = (await db.prepare('SELECT COUNT(*) AS count FROM learning_activities WHERE userId=? AND localDate=?').get(userId, today)).count;
+  (await db.prepare(`INSERT OR IGNORE INTO daily_learning_goals (userId,localDate,target,progress) VALUES (?,?,?,?)`)
+    .run(userId, today, DAILY_GOAL_TARGET, progress));
+  const goal = (await db.prepare('SELECT * FROM daily_learning_goals WHERE userId=? AND localDate=?').get(userId, today));
   const rewards = [];
   if (goal.progress < progress || goal.target !== DAILY_GOAL_TARGET) {
-    db.prepare('UPDATE daily_learning_goals SET target=?, progress=? WHERE userId=? AND localDate=?')
-      .run(DAILY_GOAL_TARGET, progress, userId, today);
+    (await db.prepare('UPDATE daily_learning_goals SET target=?, progress=? WHERE userId=? AND localDate=?')
+      .run(DAILY_GOAL_TARGET, progress, userId, today));
   }
   if (progress >= DAILY_GOAL_TARGET && !goal.completedAt) {
-    db.prepare('UPDATE daily_learning_goals SET completedAt=? WHERE userId=? AND localDate=? AND completedAt IS NULL')
-      .run(now.toISOString(), userId, today);
-    const dailyReward = grantXp(db, userId, {
+    (await db.prepare('UPDATE daily_learning_goals SET completedAt=? WHERE userId=? AND localDate=? AND completedAt IS NULL')
+      .run(now.toISOString(), userId, today));
+    const dailyReward = (await grantXp(db, userId, {
       eventKey: `daily-goal:${today}`, sourceType: 'daily-goal', sourceId: today,
       xp: REWARDS.dailyGoal, reason: 'Daily learning goal completed'
-    });
+    }));
     if (dailyReward) rewards.push(dailyReward);
-    insertNotification(db, userId, `daily-goal:${today}`, 'goal', 'Daily goal complete', `You completed ${DAILY_GOAL_TARGET} learning activities today.`, { progress, target: DAILY_GOAL_TARGET });
+    (await insertNotification(db, userId, `daily-goal:${today}`, 'goal', 'Daily goal complete', `You completed ${DAILY_GOAL_TARGET} learning activities today.`, { progress, target: DAILY_GOAL_TARGET }));
   }
   if ([3, 7, 14, 30, 60, 100, 365].includes(current)) {
-    insertNotification(db, userId, `streak:${current}`, 'streak', `${current}-day streak`, 'Your learning streak reached a new milestone.', { currentStreak: current });
+    (await insertNotification(db, userId, `streak:${current}`, 'streak', `${current}-day streak`, 'Your learning streak reached a new milestone.', { currentStreak: current }));
   }
   return { inserted: true, localDate: today, currentStreak: current, longestStreak: longest, goal: { target: DAILY_GOAL_TARGET, progress, completed: progress >= DAILY_GOAL_TARGET }, rewards };
 }
 
-function computeMetrics(db, userId) {
-  const profile = ensureProfile(db, userId);
-  const objectiveRows = db.prepare(`SELECT uo.bookId, uo.objectiveIndex, sb.subjectName FROM user_objectives uo
-    JOIN simulation_books sb ON sb.id=uo.bookId WHERE uo.userId=?`).all(userId);
+async function computeMetrics(db, userId) {
+  const profile = (await ensureProfile(db, userId));
+  const objectiveRows = (await db.prepare(`SELECT uo.bookId, uo.objectiveIndex, sb.subjectName FROM user_objectives uo
+    JOIN simulation_books sb ON sb.id=uo.bookId WHERE uo.userId=?`).all(userId));
   const objectiveByBook = new Map();
   const subjectObjectives = new Map();
   const subjectTouches = new Set();
@@ -337,12 +329,12 @@ function computeMetrics(db, userId) {
     const total = book?.edu?.objectives?.length || 0;
     if (total > 0 && indices.size >= total) booksCompleted++;
   }
-  const quizRows = db.prepare(`SELECT bookId, MAX(CAST(score AS REAL)/CASE WHEN totalQuestions>0 THEN totalQuestions ELSE 1 END) AS best
-    FROM quiz_attempts WHERE userId=? GROUP BY bookId`).all(userId);
+  const quizRows = (await db.prepare(`SELECT bookId, MAX(CAST(score AS REAL)/CASE WHEN totalQuestions>0 THEN totalQuestions ELSE 1 END) AS best
+    FROM quiz_attempts WHERE userId=? GROUP BY bookId`).all(userId));
   const quizBooks = quizRows.length;
   const highQuizBooks = quizRows.filter(row => row.best >= 0.8).length;
   const perfectQuizBooks = quizRows.filter(row => row.best >= 0.999999).length;
-  const experiments = db.prepare(`SELECT COUNT(DISTINCT bookId) AS count FROM learning_activities WHERE userId=? AND activityType='experiment'`).get(userId).count;
+  const experiments = (await db.prepare(`SELECT COUNT(DISTINCT bookId) AS count FROM learning_activities WHERE userId=? AND activityType='experiment'`).get(userId)).count;
   const metrics = {
     objectives: objectiveRows.length,
     booksCompleted,
@@ -365,77 +357,81 @@ function computeMetrics(db, userId) {
   return { metrics, subjectTargets, objectiveByBook, subjectObjectives, quizRows };
 }
 
-function refreshAchievements(db, userId) {
-  const { metrics, subjectTargets } = computeMetrics(db, userId);
+async function refreshAchievements(db, userId) {
+  const { metrics, subjectTargets } = (await computeMetrics(db, userId));
   const unlockedNow = [];
   for (const item of ACHIEVEMENTS) {
     const target = subjectTargets[item.metric] ?? item.target;
     if (!target || (metrics[item.metric] || 0) < target) continue;
-    const result = db.prepare(`INSERT OR IGNORE INTO user_achievements (id,userId,achievementId,unlockedAt)
-      SELECT ?, ?, id, ? FROM achievements WHERE code=?`).run(uid('ua'), userId, new Date().toISOString(), item.code);
+    const result = (await db.prepare(`INSERT OR IGNORE INTO user_achievements (id,userId,achievementId,unlockedAt)
+      SELECT ?, ?, id, ? FROM achievements WHERE code=?`).run(uid('ua'), userId, new Date().toISOString(), item.code));
     if (!result.changes) continue;
-    const reward = grantXp(db, userId, {
+    const reward = (await grantXp(db, userId, {
       eventKey: `achievement:${item.code}`, sourceType: 'achievement', sourceId: item.code,
       xp: item.xpReward, reason: `Achievement unlocked: ${item.title}`
-    });
-    insertNotification(db, userId, `achievement:${item.code}`, 'achievement', `Achievement unlocked — ${item.title}`, item.description, { code: item.code, icon: item.icon, xp: item.xpReward });
+    }));
+    (await insertNotification(db, userId, `achievement:${item.code}`, 'achievement', `Achievement unlocked — ${item.title}`, item.description, { code: item.code, icon: item.icon, xp: item.xpReward }));
     unlockedNow.push({ ...item, unlockedAt: new Date().toISOString(), reward });
   }
   return unlockedNow;
 }
 
-function completeObjective(db, userId, book, objectiveIndex) {
+async function completeObjective(db, userId, book, objectiveIndex) {
   const objectives = Array.isArray(book.edu?.objectives) ? book.edu.objectives : [];
   if (!Number.isInteger(objectiveIndex) || objectiveIndex < 0 || objectiveIndex >= objectives.length) {
     const error = new Error('Unknown learning objective.'); error.status = 400; throw error;
   }
-  return transaction(db, () => {
-    ensureProfile(db, userId);
+  return transaction(db, async () => {
+    (await ensureProfile(db, userId));
     const now = new Date().toISOString();
-    const inserted = db.prepare(`INSERT OR IGNORE INTO user_objectives (id,userId,bookId,objectiveIndex,completedAt)
-      VALUES (?,?,?,?,?)`).run(uid('obj'), userId, book.id, objectiveIndex, now);
+    const inserted = (await db.prepare(`INSERT OR IGNORE INTO user_objectives (id,userId,bookId,objectiveIndex,completedAt)
+      VALUES (?,?,?,?,?)`).run(uid('obj'), userId, book.id, objectiveIndex, now));
     if (!inserted.changes) return { completed: false, alreadyCompleted: true, rewards: [], unlocked: [] };
-    const activity = recordActivity(db, userId, {
+    const activity = (await recordActivity(db, userId, {
       eventKey: `objective:${book.id}:${objectiveIndex}`, activityType: 'objective', bookId: book.id, subjectName: book.subjectName
-    });
-    const rewards = [grantXp(db, userId, {
+    }));
+    const rewards = [(await grantXp(db, userId, {
       eventKey: `objective:${book.id}:${objectiveIndex}`, sourceType: 'objective', sourceId: `${book.id}:${objectiveIndex}`,
       subjectName: book.subjectName, xp: REWARDS.objective, reason: `${book.title} learning objective completed`
-    }), ...activity.rewards].filter(Boolean);
+    })), ...activity.rewards].filter(Boolean);
 
-    const bookDone = db.prepare('SELECT COUNT(*) AS count FROM user_objectives WHERE userId=? AND bookId=?').get(userId, book.id).count;
+    const bookDone = (await db.prepare('SELECT COUNT(*) AS count FROM user_objectives WHERE userId=? AND bookId=?').get(userId, book.id)).count;
     if (objectives.length > 0 && bookDone >= objectives.length) {
-      const reward = grantXp(db, userId, {
+      const reward = (await grantXp(db, userId, {
         eventKey: `book-complete:${book.id}`, sourceType: 'book-complete', sourceId: book.id,
         subjectName: book.subjectName, xp: REWARDS.bookComplete, reason: `${book.title} completed`
-      });
+      }));
       if (reward) rewards.push(reward);
     }
     const subjectBooks = catalog.ALL_BOOKS.filter(item => item.subjectName === book.subjectName);
-    const subjectDone = subjectBooks.every(item => {
+    let subjectDone = true;
+    for (const item of subjectBooks) {
       const total = item.edu?.objectives?.length || 0;
-      if (!total) return true;
-      const count = db.prepare('SELECT COUNT(*) AS count FROM user_objectives WHERE userId=? AND bookId=?').get(userId, item.id).count;
-      return count >= total;
-    });
+      if (!total) continue;
+      const count = (await db.prepare('SELECT COUNT(*) AS count FROM user_objectives WHERE userId=? AND bookId=?').get(userId, item.id)).count;
+      if (count < total) {
+        subjectDone = false;
+        break;
+      }
+    }
     if (subjectDone) {
       const slug = catalog.SUBJECTS.find(item => item.name === book.subjectName)?.slug || book.subjectName.toLowerCase().replace(/[^a-z0-9]+/g, '-');
-      const reward = grantXp(db, userId, {
+      const reward = (await grantXp(db, userId, {
         eventKey: `subject-complete:${slug}`, sourceType: 'subject-complete', sourceId: slug,
         subjectName: book.subjectName, xp: REWARDS.subjectComplete, reason: `${book.subjectName} objectives completed`
-      });
+      }));
       if (reward) rewards.push(reward);
     }
-    const unlocked = refreshAchievements(db, userId);
+    const unlocked = (await refreshAchievements(db, userId));
     unlocked.forEach(item => { if (item.reward) rewards.push(item.reward); });
     return {
       completed: true, alreadyCompleted: false, rewards, unlocked,
-      objectiveIndices: db.prepare('SELECT objectiveIndex FROM user_objectives WHERE userId=? AND bookId=? ORDER BY objectiveIndex').all(userId, book.id).map(row => row.objectiveIndex)
+      objectiveIndices: (await db.prepare('SELECT objectiveIndex FROM user_objectives WHERE userId=? AND bookId=? ORDER BY objectiveIndex').all(userId, book.id)).map(row => row.objectiveIndex)
     };
   });
 }
 
-function completeQuiz(db, userId, book, answers) {
+async function completeQuiz(db, userId, book, answers) {
   const questions = book.quiz || [];
   if (!questions.length || !Array.isArray(answers) || answers.length !== questions.length ||
       answers.some((answer, index) => !Number.isInteger(Number(answer)) || Number(answer) < 0 || Number(answer) >= (questions[index]?.options?.length || 0))) {
@@ -444,103 +440,103 @@ function completeQuiz(db, userId, book, answers) {
   let score = 0;
   questions.forEach((question, index) => { if (Number(answers[index]) === question.correctIndex) score++; });
   const percent = score / questions.length;
-  return transaction(db, () => {
-    ensureProfile(db, userId);
+  return transaction(db, async () => {
+    (await ensureProfile(db, userId));
     const now = new Date().toISOString();
-    const priorQuiz = db.prepare('SELECT COUNT(*) AS count FROM quiz_attempts WHERE userId=? AND bookId=?').get(userId, book.id).count;
+    const priorQuiz = (await db.prepare('SELECT COUNT(*) AS count FROM quiz_attempts WHERE userId=? AND bookId=?').get(userId, book.id)).count;
     const id = uid('qz');
-    db.prepare(`INSERT INTO quiz_attempts (id,userId,bookId,title,subjectName,score,totalQuestions,answersJson,passed,timestamp)
-      VALUES (?,?,?,?,?,?,?,?,?,?)`).run(id, userId, book.id, book.title, book.subjectName, score, questions.length, JSON.stringify(answers), percent >= 0.6 ? 1 : 0, now);
-    const cur = db.prepare('SELECT * FROM user_progress WHERE userId=? AND bookId=?').get(userId, book.id);
+    (await db.prepare(`INSERT INTO quiz_attempts (id,userId,bookId,title,subjectName,score,totalQuestions,answersJson,passed,timestamp)
+      VALUES (?,?,?,?,?,?,?,?,?,?)`).run(id, userId, book.id, book.title, book.subjectName, score, questions.length, JSON.stringify(answers), percent >= 0.6 ? 1 : 0, now));
+    const cur = (await db.prepare('SELECT * FROM user_progress WHERE userId=? AND bookId=?').get(userId, book.id));
     const best = Math.max(cur?.bestQuizScore || 0, score);
     const passed = percent >= 0.6;
     const pct = (cur?.viewedIntro ? 25 : 0) + (cur?.ranSimulation ? 35 : 0) + (cur?.challengeCompleted ? 20 : 0) + ((cur?.quizPassed || passed) ? 20 : 0);
     if (cur) {
-      db.prepare('UPDATE user_progress SET quizPassed=?,bestQuizScore=?,completionPct=?,updatedAt=? WHERE id=?').run((cur.quizPassed || passed) ? 1 : 0, best, pct, now, cur.id);
+      (await db.prepare('UPDATE user_progress SET quizPassed=?,bestQuizScore=?,completionPct=?,updatedAt=? WHERE id=?').run((cur.quizPassed || passed) ? 1 : 0, best, pct, now, cur.id));
     } else {
-      db.prepare(`INSERT INTO user_progress (id,userId,bookId,viewedIntro,ranSimulation,experimentSaved,challengeCompleted,quizPassed,bestQuizScore,completionPct,updatedAt)
-        VALUES (?,?,?,1,0,0,0,?,?,?,?)`).run(uid('prg'), userId, book.id, passed ? 1 : 0, best, 45, now);
+      (await db.prepare(`INSERT INTO user_progress (id,userId,bookId,viewedIntro,ranSimulation,experimentSaved,challengeCompleted,quizPassed,bestQuizScore,completionPct,updatedAt)
+        VALUES (?,?,?,1,0,0,0,?,?,?,?)`).run(uid('prg'), userId, book.id, passed ? 1 : 0, best, 45, now));
     }
 
     const rewards = [];
     if (!priorQuiz) {
-      const activity = recordActivity(db, userId, { eventKey: `quiz:${book.id}`, activityType: 'quiz', bookId: book.id, subjectName: book.subjectName });
-      const reward = grantXp(db, userId, { eventKey: `quiz:${book.id}:complete`, sourceType: 'quiz', sourceId: book.id,
-        subjectName: book.subjectName, xp: REWARDS.quiz, reason: `${book.title} quiz completed` });
+      const activity = (await recordActivity(db, userId, { eventKey: `quiz:${book.id}`, activityType: 'quiz', bookId: book.id, subjectName: book.subjectName }));
+      const reward = (await grantXp(db, userId, { eventKey: `quiz:${book.id}:complete`, sourceType: 'quiz', sourceId: book.id,
+        subjectName: book.subjectName, xp: REWARDS.quiz, reason: `${book.title} quiz completed` }));
       if (reward) rewards.push(reward);
       rewards.push(...activity.rewards);
     }
     if (percent >= 0.8) {
-      const reward = grantXp(db, userId, { eventKey: `quiz:${book.id}:score80`, sourceType: 'quiz-score', sourceId: book.id,
-        subjectName: book.subjectName, xp: REWARDS.quiz80, reason: `80%+ score on ${book.title}` });
+      const reward = (await grantXp(db, userId, { eventKey: `quiz:${book.id}:score80`, sourceType: 'quiz-score', sourceId: book.id,
+        subjectName: book.subjectName, xp: REWARDS.quiz80, reason: `80%+ score on ${book.title}` }));
       if (reward) rewards.push(reward);
     }
     if (percent >= 0.999999) {
-      const reward = grantXp(db, userId, { eventKey: `quiz:${book.id}:perfect`, sourceType: 'quiz-perfect', sourceId: book.id,
-        subjectName: book.subjectName, xp: REWARDS.quizPerfect, reason: `Perfect score on ${book.title}` });
+      const reward = (await grantXp(db, userId, { eventKey: `quiz:${book.id}:perfect`, sourceType: 'quiz-perfect', sourceId: book.id,
+        subjectName: book.subjectName, xp: REWARDS.quizPerfect, reason: `Perfect score on ${book.title}` }));
       if (reward) rewards.push(reward);
     }
-    const unlocked = refreshAchievements(db, userId);
+    const unlocked = (await refreshAchievements(db, userId));
     unlocked.forEach(item => { if (item.reward) rewards.push(item.reward); });
     return { id, score, totalQuestions: questions.length, passed, rewards, unlocked };
   });
 }
 
-function completeExperiment(db, userId, book, body) {
+async function completeExperiment(db, userId, book, body) {
   const inputs = body?.inputs && typeof body.inputs === 'object' && !Array.isArray(body.inputs) ? body.inputs : null;
   const metrics = Array.isArray(body?.metrics) ? body.metrics.slice(0, 24) : [];
   if (!inputs || !metrics.length || metrics.some(metric => !metric || typeof metric.label !== 'string' || metric.label.length > 80 ||
       (typeof metric.value !== 'string' && typeof metric.value !== 'number') || String(metric.value).length > 120)) {
     const error = new Error('Save a simulation snapshot with its current inputs and calculated metrics.'); error.status = 400; throw error;
   }
-  return transaction(db, () => {
-    ensureProfile(db, userId);
+  return transaction(db, async () => {
+    (await ensureProfile(db, userId));
     const now = new Date().toISOString();
     const id = uid('exp');
     // The browser-provided challengePassed flag is retained for the notebook display,
     // but it never controls XP, streaks, achievements, or leaderboard scores.
     const claimedChallenge = body?.challengePassed ? 1 : 0;
-    db.prepare(`INSERT INTO experiment_results (id,userId,bookId,title,subjectName,inputsJson,metricsJson,challengePassed,timestamp)
-      VALUES (?,?,?,?,?,?,?,?,?)`).run(id, userId, book.id, book.title, book.subjectName, JSON.stringify(inputs), JSON.stringify(metrics), claimedChallenge, now);
-    const prior = db.prepare(`SELECT COUNT(*) AS count FROM learning_activities WHERE userId=? AND activityType='experiment' AND bookId=?`).get(userId, book.id).count;
+    (await db.prepare(`INSERT INTO experiment_results (id,userId,bookId,title,subjectName,inputsJson,metricsJson,challengePassed,timestamp)
+      VALUES (?,?,?,?,?,?,?,?,?)`).run(id, userId, book.id, book.title, book.subjectName, JSON.stringify(inputs), JSON.stringify(metrics), claimedChallenge, now));
+    const prior = (await db.prepare(`SELECT COUNT(*) AS count FROM learning_activities WHERE userId=? AND activityType='experiment' AND bookId=?`).get(userId, book.id)).count;
     const rewards = [];
     if (!prior) {
-      const activity = recordActivity(db, userId, { eventKey: `experiment:${book.id}`, activityType: 'experiment', bookId: book.id, subjectName: book.subjectName });
-      const reward = grantXp(db, userId, { eventKey: `experiment:${book.id}:first`, sourceType: 'experiment', sourceId: book.id,
-        subjectName: book.subjectName, xp: REWARDS.guidedExperiment, reason: `First experiment saved for ${book.title}` });
+      const activity = (await recordActivity(db, userId, { eventKey: `experiment:${book.id}`, activityType: 'experiment', bookId: book.id, subjectName: book.subjectName }));
+      const reward = (await grantXp(db, userId, { eventKey: `experiment:${book.id}:first`, sourceType: 'experiment', sourceId: book.id,
+        subjectName: book.subjectName, xp: REWARDS.guidedExperiment, reason: `First experiment saved for ${book.title}` }));
       if (reward) rewards.push(reward);
       rewards.push(...activity.rewards);
     }
-    const cur = db.prepare('SELECT * FROM user_progress WHERE userId=? AND bookId=?').get(userId, book.id);
+    const cur = (await db.prepare('SELECT * FROM user_progress WHERE userId=? AND bookId=?').get(userId, book.id));
     if (cur) {
-      db.prepare(`UPDATE user_progress SET experimentSaved=1,ranSimulation=1,updatedAt=? WHERE id=?`).run(now, cur.id);
+      (await db.prepare(`UPDATE user_progress SET experimentSaved=1,ranSimulation=1,updatedAt=? WHERE id=?`).run(now, cur.id));
     } else {
-      db.prepare(`INSERT INTO user_progress (id,userId,bookId,viewedIntro,ranSimulation,experimentSaved,challengeCompleted,quizPassed,bestQuizScore,completionPct,updatedAt)
-        VALUES (?,?,?,1,1,1,0,0,0,60,?)`).run(uid('prg'), userId, book.id, now);
+      (await db.prepare(`INSERT INTO user_progress (id,userId,bookId,viewedIntro,ranSimulation,experimentSaved,challengeCompleted,quizPassed,bestQuizScore,completionPct,updatedAt)
+        VALUES (?,?,?,1,1,1,0,0,0,60,?)`).run(uid('prg'), userId, book.id, now));
     }
-    const unlocked = refreshAchievements(db, userId);
+    const unlocked = (await refreshAchievements(db, userId));
     unlocked.forEach(item => { if (item.reward) rewards.push(item.reward); });
     return { id, timestamp: now, rewards, unlocked };
   });
 }
 
-function buildDashboard(db, userId) {
-  const user = db.prepare('SELECT id,name,role FROM users WHERE id=?').get(userId);
-  const profile = ensureProfile(db, userId, user?.name);
+async function buildDashboard(db, userId) {
+  const user = (await db.prepare('SELECT id,name,role FROM users WHERE id=?').get(userId));
+  const profile = (await ensureProfile(db, userId, user?.name));
   const today = localDate(new Date(), profile.timezone);
   const week = weekStart(new Date(), WEEK_TIME_ZONE);
-  const goalCount = db.prepare('SELECT COUNT(*) AS count FROM learning_activities WHERE userId=? AND localDate=?').get(userId, today).count;
-  db.prepare(`INSERT OR IGNORE INTO daily_learning_goals (userId,localDate,target,progress,completedAt) VALUES (?,?,?,?,?)`)
-    .run(userId, today, DAILY_GOAL_TARGET, goalCount, goalCount >= DAILY_GOAL_TARGET ? new Date().toISOString() : null);
-  db.prepare(`UPDATE daily_learning_goals SET progress=?,target=? WHERE userId=? AND localDate=?`).run(goalCount, DAILY_GOAL_TARGET, userId, today);
-  const goal = db.prepare('SELECT * FROM daily_learning_goals WHERE userId=? AND localDate=?').get(userId, today);
-  const completed = db.prepare('SELECT objectiveIndex FROM user_objectives WHERE userId=? ORDER BY bookId,objectiveIndex').all(userId);
+  const goalCount = (await db.prepare('SELECT COUNT(*) AS count FROM learning_activities WHERE userId=? AND localDate=?').get(userId, today)).count;
+  (await db.prepare(`INSERT OR IGNORE INTO daily_learning_goals (userId,localDate,target,progress,completedAt) VALUES (?,?,?,?,?)`)
+    .run(userId, today, DAILY_GOAL_TARGET, goalCount, goalCount >= DAILY_GOAL_TARGET ? new Date().toISOString() : null));
+  (await db.prepare(`UPDATE daily_learning_goals SET progress=?,target=? WHERE userId=? AND localDate=?`).run(goalCount, DAILY_GOAL_TARGET, userId, today));
+  const goal = (await db.prepare('SELECT * FROM daily_learning_goals WHERE userId=? AND localDate=?').get(userId, today));
+  const completed = (await db.prepare('SELECT objectiveIndex FROM user_objectives WHERE userId=? ORDER BY bookId,objectiveIndex').all(userId));
   const completedObjectives = {};
-  for (const row of db.prepare('SELECT bookId,objectiveIndex FROM user_objectives WHERE userId=?').all(userId)) {
+  for (const row of (await db.prepare('SELECT bookId,objectiveIndex FROM user_objectives WHERE userId=?').all(userId))) {
     (completedObjectives[row.bookId] ||= []).push(row.objectiveIndex);
   }
-  const { metrics, subjectTargets } = computeMetrics(db, userId);
-  const unlocked = new Map(db.prepare(`SELECT a.code,ua.unlockedAt FROM user_achievements ua JOIN achievements a ON a.id=ua.achievementId WHERE ua.userId=?`).all(userId).map(row => [row.code, row.unlockedAt]));
+  const { metrics, subjectTargets } = (await computeMetrics(db, userId));
+  const unlocked = new Map((await db.prepare(`SELECT a.code,ua.unlockedAt FROM user_achievements ua JOIN achievements a ON a.id=ua.achievementId WHERE ua.userId=?`).all(userId)).map(row => [row.code, row.unlockedAt]));
   const achievements = ACHIEVEMENTS.map(item => {
     const target = subjectTargets[item.metric] ?? item.target;
     const progress = Math.min(target, metrics[item.metric] || 0);
@@ -549,18 +545,18 @@ function buildDashboard(db, userId) {
   const level = levelForXp(profile.xpTotal);
   const activityAgeDays = profile.lastActivityDate ? dateDiff(profile.lastActivityDate, today) : null;
   const currentStreak = activityAgeDays != null && activityAgeDays >= 0 && activityAgeDays <= 1 ? profile.currentStreak : 0;
-  const activityDays = new Set(db.prepare('SELECT DISTINCT localDate FROM learning_activities WHERE userId=? AND localDate>=? ORDER BY localDate')
-    .all(userId, shiftDate(today, -6)).map(row => row.localDate));
+  const activityDays = new Set((await db.prepare('SELECT DISTINCT localDate FROM learning_activities WHERE userId=? AND localDate>=? ORDER BY localDate')
+    .all(userId, shiftDate(today, -6))).map(row => row.localDate));
   const weekCalendar = Array.from({ length: 7 }, (_, index) => {
     const date = shiftDate(today, index - 6);
     return { date, active: activityDays.has(date), isToday: date === today };
   });
-  const recentRewards = db.prepare('SELECT xp,reason,sourceType,subjectName,createdAt FROM xp_ledger WHERE userId=? ORDER BY createdAt DESC LIMIT 12').all(userId);
-  const currentWeekXp = db.prepare('SELECT COALESCE(SUM(xp),0) AS xp FROM xp_ledger WHERE userId=? AND weekStart=?').get(userId, week).xp;
-  const stats = computeMetrics(db, userId).metrics;
-  const groupRows = db.prepare(`SELECT DISTINCT ta.id,ta.title,ta.bookId FROM assignment_submissions s
-    JOIN teacher_assignments ta ON ta.id=s.assignmentId WHERE s.studentId=? ORDER BY ta.createdAt DESC`).all(userId);
-  const notificationCount = db.prepare('SELECT COUNT(*) AS count FROM gamification_notifications WHERE userId=? AND readAt IS NULL').get(userId).count;
+  const recentRewards = (await db.prepare('SELECT xp,reason,sourceType,subjectName,createdAt FROM xp_ledger WHERE userId=? ORDER BY createdAt DESC LIMIT 12').all(userId));
+  const currentWeekXp = (await db.prepare('SELECT COALESCE(SUM(xp),0) AS xp FROM xp_ledger WHERE userId=? AND weekStart=?').get(userId, week)).xp;
+  const stats = (await computeMetrics(db, userId)).metrics;
+  const groupRows = (await db.prepare(`SELECT DISTINCT ta.id,ta.title,ta.bookId FROM assignment_submissions s
+    JOIN teacher_assignments ta ON ta.id=s.assignmentId WHERE s.studentId=? ORDER BY ta.createdAt DESC`).all(userId));
+  const notificationCount = (await db.prepare('SELECT COUNT(*) AS count FROM gamification_notifications WHERE userId=? AND readAt IS NULL').get(userId)).count;
   return {
     profile: {
       publicName: profile.publicName || user?.name || 'Student', avatar: profile.avatar, leaderboardOptIn: !!profile.leaderboardOptIn,
@@ -594,7 +590,7 @@ function publicEntry(row) {
   };
 }
 
-function leaderboard(db, userId, options = {}) {
+async function leaderboard(db, userId, options = {}) {
   const period = ['weekly', 'all-time', 'subject', 'class'].includes(options.period) ? options.period : 'weekly';
   const page = Math.max(1, Math.min(100000, Number.parseInt(options.page, 10) || 1));
   const limit = Math.max(1, Math.min(50, Number.parseInt(options.limit, 10) || 20));
@@ -617,8 +613,8 @@ function leaderboard(db, userId, options = {}) {
     scoreSelect = 'COALESCE(score.xp,0)';
   } else if (period === 'class') {
     const assignmentId = String(options.assignmentId || '');
-    const assignment = db.prepare(`SELECT ta.id,ta.title FROM teacher_assignments ta JOIN assignment_submissions mine ON mine.assignmentId=ta.id
-      WHERE ta.id=? AND mine.studentId=?`).get(assignmentId, userId);
+    const assignment = (await db.prepare(`SELECT ta.id,ta.title FROM teacher_assignments ta JOIN assignment_submissions mine ON mine.assignmentId=ta.id
+      WHERE ta.id=? AND mine.studentId=?`).get(assignmentId, userId));
     if (!assignment) {
       const error = new Error('Choose a class or assignment cohort you have joined.'); error.status = 400; throw error;
     }
@@ -644,12 +640,12 @@ function leaderboard(db, userId, options = {}) {
   // The public-name filter is applied to the displayed list only; current rank remains global.
   const listParams = [...params];
   if (search) listParams.push(`%${search.toLowerCase()}%`);
-  const rows = db.prepare(`${base} SELECT * FROM ranked ${where} ORDER BY position LIMIT ? OFFSET ?`).all(...listParams, limit, offset);
-  const countRows = db.prepare(`${base} SELECT COUNT(*) AS count FROM ranked ${where}`).get(...listParams);
-  const current = db.prepare(`${base} SELECT * FROM ranked WHERE userId=?`).get(...params, userId);
+  const rows = (await db.prepare(`${base} SELECT * FROM ranked ${where} ORDER BY position LIMIT ? OFFSET ?`).all(...listParams, limit, offset));
+  const countRows = (await db.prepare(`${base} SELECT COUNT(*) AS count FROM ranked ${where}`).get(...listParams));
+  const current = (await db.prepare(`${base} SELECT * FROM ranked WHERE userId=?`).get(...params, userId));
   let xpToNext = null;
   if (current) {
-    const previous = db.prepare(`${base} SELECT xp FROM ranked WHERE position<? ORDER BY position DESC LIMIT 1`).get(...params, current.position);
+    const previous = (await db.prepare(`${base} SELECT xp FROM ranked WHERE position<? ORDER BY position DESC LIMIT 1`).get(...params, current.position));
     if (previous) xpToNext = Math.max(0, previous.xp - current.xp + 1);
   }
   return {
@@ -662,16 +658,16 @@ function leaderboard(db, userId, options = {}) {
   };
 }
 
-function weeklyHistory(db, userId, weeks = 8) {
-  const profile = ensureProfile(db, userId);
+async function weeklyHistory(db, userId, weeks = 8) {
+  const profile = (await ensureProfile(db, userId));
   const currentWeek = weekStart(new Date(), WEEK_TIME_ZONE);
-  const rows = db.prepare(`SELECT weekStart, SUM(xp) AS xp FROM xp_ledger WHERE userId=? AND weekStart<? GROUP BY weekStart ORDER BY weekStart DESC LIMIT ?`)
-    .all(userId, currentWeek, Math.max(1, Math.min(26, Number(weeks) || 8)));
+  const rows = (await db.prepare(`SELECT weekStart, SUM(xp) AS xp FROM xp_ledger WHERE userId=? AND weekStart<? GROUP BY weekStart ORDER BY weekStart DESC LIMIT ?`)
+    .all(userId, currentWeek, Math.max(1, Math.min(26, Number(weeks) || 8))));
   return rows.map(row => ({ weekStart: row.weekStart, xp: row.xp, displayName: profile.publicName || 'You' }));
 }
 
-function setPreferences(db, userId, body) {
-  const user = db.prepare('SELECT name FROM users WHERE id=?').get(userId);
+async function setPreferences(db, userId, body) {
+  const user = (await db.prepare('SELECT name FROM users WHERE id=?').get(userId));
   const publicName = String(body?.publicName ?? '').trim().slice(0, 32);
   const allowedAvatars = new Set(['🚀', '🧪', '🧠', '🔭', '⚡', '🌱', '📐', '🧬', '🌟', '🛰️']);
   const avatar = allowedAvatars.has(body?.avatar) ? body.avatar : null;
@@ -681,16 +677,16 @@ function setPreferences(db, userId, body) {
   if (publicName && publicName.length < 2) {
     const error = new Error('Display name must contain at least 2 characters.'); error.status = 400; throw error;
   }
-  return transaction(db, () => {
-    ensureProfile(db, userId, user?.name);
-    const profile = db.prepare('SELECT * FROM gamification_profiles WHERE userId=?').get(userId);
-    db.prepare(`UPDATE gamification_profiles SET publicName=?,avatar=?,timezone=?,leaderboardOptIn=?,notificationsEnabled=?,updatedAt=? WHERE userId=?`)
+  return transaction(db, async () => {
+    (await ensureProfile(db, userId, user?.name));
+    const profile = (await db.prepare('SELECT * FROM gamification_profiles WHERE userId=?').get(userId));
+    (await db.prepare(`UPDATE gamification_profiles SET publicName=?,avatar=?,timezone=?,leaderboardOptIn=?,notificationsEnabled=?,updatedAt=? WHERE userId=?`)
       .run(publicName || profile.publicName || user?.name || 'Student', avatar || profile.avatar, timezone,
         optIn == null ? profile.leaderboardOptIn : optIn,
         notificationsEnabled == null ? profile.notificationsEnabled : notificationsEnabled,
-        new Date().toISOString(), userId);
-    if (optIn === 0) db.prepare('DELETE FROM weekly_competition_results WHERE userId=?').run(userId);
-    return db.prepare('SELECT publicName,avatar,timezone,leaderboardOptIn,notificationsEnabled FROM gamification_profiles WHERE userId=?').get(userId);
+        new Date().toISOString(), userId));
+    if (optIn === 0) (await db.prepare('DELETE FROM weekly_competition_results WHERE userId=?').run(userId));
+    return (await db.prepare('SELECT publicName,avatar,timezone,leaderboardOptIn,notificationsEnabled FROM gamification_profiles WHERE userId=?').get(userId));
   });
 }
 

@@ -1,7 +1,8 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
-const { DatabaseSync } = require('node:sqlite');
+const { AsyncLocalStorage } = require('node:async_hooks');
+const { createClient } = require('@libsql/client');
 const catalog = require('../js/data/index.js');
 const gamification = require('./gamification');
 
@@ -9,25 +10,157 @@ const DATA_DIR = path.join(__dirname, '..', 'data');
 const DB_PATH = process.env.SQLITE_PATH || path.join(DATA_DIR, 'nova.db');
 
 let db = null;
+let dbReady = null;
+let localDb = null;
+let tursoClient = null;
+const remoteTransaction = new AsyncLocalStorage();
+const localTransaction = new AsyncLocalStorage();
+let localTransactionTail = Promise.resolve();
 
 function uid(prefix = 'id') {
   return `${prefix}_${crypto.randomBytes(8).toString('hex')}`;
 }
 
+function rowsFromResult(result) {
+  const columns = result.columns || [];
+  return (result.rows || []).map(row => {
+    if (!Array.isArray(row)) return row;
+    const mapped = {};
+    columns.forEach((column, index) => {
+      const name = typeof column === 'string' ? column : column.name;
+      mapped[name] = row[name] ?? row[index];
+    });
+    return mapped;
+  });
+}
+
+async function waitForLocalTransaction() {
+  if (localTransaction.getStore()) return;
+  while (true) {
+    const pending = localTransactionTail;
+    await pending;
+    if (pending === localTransactionTail) return;
+  }
+}
+
+async function executeRaw(method, sql, args) {
+  if (tursoClient) {
+    const tx = remoteTransaction.getStore();
+    const result = await (tx || tursoClient).execute({ sql, args });
+    if (method === 'run') {
+      return { changes: result.rowsAffected, lastInsertRowid: result.lastInsertRowid };
+    }
+    const rows = rowsFromResult(result);
+    return method === 'get' ? rows[0] : rows;
+  }
+
+  await waitForLocalTransaction();
+  const statement = localDb.prepare(sql);
+  return statement[method](...args);
+}
+
+async function execRaw(sql) {
+  if (tursoClient) return tursoClient.executeMultiple(sql);
+  return localDb.exec(sql);
+}
+
+async function transactionRaw(fn) {
+  if (tursoClient) {
+    const tx = await tursoClient.transaction('write');
+    return remoteTransaction.run(tx, async () => {
+      try {
+        const value = await fn();
+        await tx.commit();
+        return value;
+      } catch (error) {
+        try { await tx.rollback(); } catch {}
+        throw error;
+      }
+    });
+  }
+
+  let release;
+  const pending = localTransactionTail;
+  localTransactionTail = new Promise(resolve => { release = resolve; });
+  await pending;
+  let started = false;
+  try {
+    localDb.exec('BEGIN IMMEDIATE');
+    started = true;
+    const value = await localTransaction.run(true, fn);
+    localDb.exec('COMMIT');
+    started = false;
+    return value;
+  } catch (error) {
+    if (started) {
+      try { localDb.exec('ROLLBACK'); } catch {}
+    }
+    throw error;
+  } finally {
+    release();
+  }
+}
+
+function makeFacade(execute, exec, transaction, batch) {
+  return {
+    prepare(sql) {
+      return {
+        get: (...args) => execute('get', sql, args),
+        all: (...args) => execute('all', sql, args),
+        run: (...args) => execute('run', sql, args)
+      };
+    },
+    exec,
+    transaction,
+    batch
+  };
+}
+
+async function batchRaw(statements) {
+  if (tursoClient) return tursoClient.batch(statements, 'write');
+  return transactionRaw(async () => {
+    for (const statement of statements) {
+      await executeRaw('run', statement.sql, statement.args || []);
+    }
+  });
+}
+
 function getDb() {
   if (db) return db;
-  if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
-  db = new DatabaseSync(DB_PATH);
-  db.exec('PRAGMA foreign_keys = ON;');
-  db.exec('PRAGMA journal_mode = WAL;');
-  initSchema(db);
-  seedCatalog(db);
-  gamification.bootstrap(db);
+
+  const bootDb = makeFacade(executeRaw, execRaw, transactionRaw, batchRaw);
+  db = makeFacade(
+    async (method, sql, args) => { await dbReady; return executeRaw(method, sql, args); },
+    async sql => { await dbReady; return execRaw(sql); },
+    async fn => { await dbReady; return transactionRaw(fn); },
+    async statements => { await dbReady; return batchRaw(statements); }
+  );
+
+  dbReady = Promise.resolve().then(async () => {
+    if (process.env.TURSO_DATABASE_URL) {
+      if (!process.env.TURSO_AUTH_TOKEN) throw new Error('TURSO_AUTH_TOKEN is required when TURSO_DATABASE_URL is set.');
+      tursoClient = createClient({ url: process.env.TURSO_DATABASE_URL, authToken: process.env.TURSO_AUTH_TOKEN });
+    } else {
+      if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
+      const { DatabaseSync } = require('node:sqlite');
+      localDb = new DatabaseSync(DB_PATH);
+      localDb.exec('PRAGMA foreign_keys = ON;');
+      localDb.exec('PRAGMA journal_mode = WAL;');
+    }
+    await initSchema(bootDb);
+    await seedCatalog(bootDb);
+    await gamification.bootstrap(bootDb);
+  }).catch(error => {
+    db = null;
+    dbReady = null;
+    throw error;
+  });
+
   return db;
 }
 
-function initSchema(conn) {
-  conn.exec(`
+async function initSchema(conn) {
+  await conn.exec(`
     CREATE TABLE IF NOT EXISTS users (
       id TEXT PRIMARY KEY,
       name TEXT NOT NULL,
@@ -190,71 +323,57 @@ function initSchema(conn) {
   `);
 }
 
-function seedCatalog(conn) {
-  const existingBooks = conn.prepare('SELECT COUNT(*) AS cnt FROM simulation_books').get().cnt;
+async function seedCatalog(conn) {
+  const existingBooks = (await conn.prepare('SELECT COUNT(*) AS cnt FROM simulation_books').get()).cnt;
   if (existingBooks >= catalog.ALL_BOOKS.length) return;
 
-  conn.exec('BEGIN');
-  try {
-    const insSubj = conn.prepare(`
-      INSERT OR REPLACE INTO subjects (id, slug, name, orderIndex, description, accentColor)
-      VALUES (?, ?, ?, ?, ?, ?)
-    `);
-    const subjIdBySlug = {};
-    catalog.SUBJECTS.forEach((s, i) => {
-      const sid = `subj_${s.slug}`;
-      subjIdBySlug[s.slug] = sid;
-      insSubj.run(sid, s.slug, s.name, i + 1, s.description, s.color);
+  const statements = [];
+  const insSubj = `INSERT OR REPLACE INTO subjects (id, slug, name, orderIndex, description, accentColor)
+    VALUES (?, ?, ?, ?, ?, ?)`;
+  const subjIdBySlug = {};
+  catalog.SUBJECTS.forEach((subject, index) => {
+    const subjectId = `subj_${subject.slug}`;
+    subjIdBySlug[subject.slug] = subjectId;
+    statements.push({ sql: insSubj, args: [subjectId, subject.slug, subject.name, index + 1, subject.description, subject.color] });
+  });
+
+  const insBook = `INSERT OR REPLACE INTO simulation_books (
+    id, simId, subjectId, code, title, topicName, shortDescription, subjectName,
+    academicLevel, difficulty, durationMinutes, simulationType, coverColor, spineColor,
+    endpaperColor, learningLevel, modulesCount, year, keywordsJson, eduJson
+  ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
+  const insQuestion = `INSERT OR REPLACE INTO quiz_questions (
+    id, bookId, orderIndex, questionType, prompt, optionsJson, correctIndex, explanation, wrongExplanationsJson
+  ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`;
+
+  for (const book of catalog.ALL_BOOKS) {
+    const subjectId = subjIdBySlug[book.subjectSlug] || `subj_${book.subjectSlug}`;
+    statements.push({ sql: insBook, args: [
+      book.id, book.simId, subjectId, book.code, book.title, book.topicName, book.shortDescription, book.subjectName,
+      book.academicLevel, book.difficulty, book.durationMinutes, book.simulationType,
+      book.cover, book.spine, book.endpaper, book.learningLevel, book.modulesCount, book.year || 2026,
+      JSON.stringify(book.keywords || []), JSON.stringify(book.edu || {})
+    ] });
+    (book.quiz || []).forEach((question, index) => {
+      statements.push({ sql: insQuestion, args: [
+        `qq_${book.id}_${index}`, book.id, index, question.type || 'conceptual', question.prompt,
+        JSON.stringify(question.options || []), question.correctIndex, question.explanation || '',
+        JSON.stringify(question.wrongExplanations || [])
+      ] });
     });
-
-    const insBook = conn.prepare(`
-      INSERT OR REPLACE INTO simulation_books (
-        id, simId, subjectId, code, title, topicName, shortDescription, subjectName,
-        academicLevel, difficulty, durationMinutes, simulationType, coverColor, spineColor,
-        endpaperColor, learningLevel, modulesCount, year, keywordsJson, eduJson
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `);
-
-    const insQ = conn.prepare(`
-      INSERT OR REPLACE INTO quiz_questions (
-        id, bookId, orderIndex, questionType, prompt, optionsJson, correctIndex, explanation, wrongExplanationsJson
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `);
-
-    for (const b of catalog.ALL_BOOKS) {
-      const sid = subjIdBySlug[b.subjectSlug] || `subj_${b.subjectSlug}`;
-      insBook.run(
-        b.id, b.simId, sid, b.code, b.title, b.topicName, b.shortDescription, b.subjectName,
-        b.academicLevel, b.difficulty, b.durationMinutes, b.simulationType,
-        b.cover, b.spine, b.endpaper, b.learningLevel, b.modulesCount, b.year || 2026,
-        JSON.stringify(b.keywords || []), JSON.stringify(b.edu || {})
-      );
-      (b.quiz || []).forEach((q, qi) => {
-        insQ.run(
-          `qq_${b.id}_${qi}`, b.id, qi, q.type || 'conceptual', q.prompt,
-          JSON.stringify(q.options || []), q.correctIndex, q.explanation || '',
-          JSON.stringify(q.wrongExplanations || [])
-        );
-      });
-    }
-
-    const insAch = conn.prepare(`
-      INSERT OR REPLACE INTO achievements (id, code, title, description) VALUES (?, ?, ?, ?)
-    `);
-    [
-      ['ach_1', 'first-spark', 'First Spark', 'Inspect and explore your first simulation book'],
-      ['ach_2', 'lab-explorer', 'Lab Explorer', 'Run 5 different interactive simulations'],
-      ['ach_3', 'challenge-solver', 'Challenge Solver', 'Complete 3 simulation lab challenges'],
-      ['ach_4', 'quiz-scholar', 'Quiz Scholar', 'Score >=80% on 3 topic quizzes'],
-      ['ach_5', 'experiment-logger', 'Lab Notebook', 'Save 3 experiment snapshots'],
-      ['ach_6', 'cross-subject', 'Polymath', 'Explore 4+ academic subjects']
-    ].forEach(([id, code, title, desc]) => insAch.run(id, code, title, desc));
-
-    conn.exec('COMMIT');
-  } catch (err) {
-    conn.exec('ROLLBACK');
-    throw err;
   }
+
+  const insAchievement = 'INSERT OR REPLACE INTO achievements (id, code, title, description) VALUES (?, ?, ?, ?)';
+  [
+    ['ach_1', 'first-spark', 'First Spark', 'Inspect and explore your first simulation book'],
+    ['ach_2', 'lab-explorer', 'Lab Explorer', 'Run 5 different interactive simulations'],
+    ['ach_3', 'challenge-solver', 'Challenge Solver', 'Complete 3 simulation lab challenges'],
+    ['ach_4', 'quiz-scholar', 'Quiz Scholar', 'Score >=80% on 3 topic quizzes'],
+    ['ach_5', 'experiment-logger', 'Lab Notebook', 'Save 3 experiment snapshots'],
+    ['ach_6', 'cross-subject', 'Polymath', 'Explore 4+ academic subjects']
+  ].forEach(args => statements.push({ sql: insAchievement, args }));
+
+  await conn.batch(statements);
 }
 
 module.exports = { getDb, uid };

@@ -4,11 +4,12 @@ const catalog = require('../js/data/index.js');
 
 async function seedPostgres() {
   if (!process.env.DATABASE_URL) {
-    // Also initialize local SQLite database so npm run db:seed works in zero-config dev mode
+    // Initialize Turso when configured, otherwise local SQLite, for zero-config development.
     const { getDb } = require('../server/db.js');
     const conn = getDb();
-    const count = conn.prepare('SELECT COUNT(*) AS cnt FROM simulation_books').get().cnt;
-    console.log(`Seeded local SQLite DB with ${count} simulation books across ${catalog.SUBJECTS.length} subjects.`);
+    const count = (await conn.prepare('SELECT COUNT(*) AS cnt FROM simulation_books').get()).cnt;
+    const backend = process.env.TURSO_DATABASE_URL ? 'Turso' : 'local SQLite';
+    console.log(`Initialized ${backend} DB with ${count} simulation books across ${catalog.SUBJECTS.length} subjects.`);
     return;
   }
 
