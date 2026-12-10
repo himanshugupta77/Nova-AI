@@ -109,7 +109,7 @@ async function askTutor(body = {}) {
     throw tutorError('Gemini is not configured for this deployment. Set GEMINI_API_KEY in the Production environment.', 503, 'GEMINI_NOT_CONFIGURED');
   }
 
-  const model = process.env.GEMINI_MODEL?.trim() || 'gemini-2.5-flash';
+  const model = process.env.GEMINI_MODEL?.trim() || 'gemini-3.5-flash-lite';
   const edu = book.edu || {};
   const systemPrompt = [
     `You are NOVA AI Tutor inside the interactive academic simulation "${book.title}" (${book.subjectName} — ${book.topicName}).`,
