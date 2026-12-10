@@ -1701,7 +1701,10 @@
           : (m.source === 'error'
             ? '<div class="tutor-source-badge">Gemini API Error</div>'
             : (m.source === 'fallback' ? '<div class="tutor-source-badge">Rule-Based Tutor Fallback</div>' : ''));
-        return `<div class="tutor-msg ai">${badge}<div>${esc(m.text)}</div></div>`;
+        const content = window.NovaTutorFormatting
+          ? window.NovaTutorFormatting.render(m.text)
+          : `<div class="tutor-rich-text">${esc(m.text).replace(/\r?\n/g, '<br>')}</div>`;
+        return `<div class="tutor-msg ai">${badge}${content}</div>`;
       }).join('');
       box.scrollTop = box.scrollHeight;
     },

@@ -1239,7 +1239,7 @@ body.focus .bottom-right-controls {
   font-size: 14px;
   line-height: 1.6;
   max-width: min(860px, 90%);
-  white-space: pre-wrap;
+  white-space: normal;
   overflow-wrap: anywhere;
 }
 
@@ -1247,6 +1247,7 @@ body.focus .bottom-right-controls {
   align-self: flex-end;
   background: linear-gradient(135deg, #FF873D 0%, #D96B32 58%, #A64B20 100%);
   color: #fff;
+  white-space: pre-wrap;
 }
 
 .tutor-msg.ai {
@@ -1254,6 +1255,96 @@ body.focus .bottom-right-controls {
   background: #21140E;
   color: #F4F1EA;
   border: 1px solid rgba(255, 135, 61, .24);
+}
+
+.tutor-rich-text {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  line-height: 1.7;
+}
+
+.tutor-rich-text > :first-child { margin-top: 0; }
+.tutor-rich-text > :last-child { margin-bottom: 0; }
+.tutor-rich-text p { margin: 0 0 .78em; }
+.tutor-rich-text h1,
+.tutor-rich-text h2,
+.tutor-rich-text h3,
+.tutor-rich-text h4,
+.tutor-rich-text h5,
+.tutor-rich-text h6 {
+  color: #FFD0AC;
+  font-family: 'Inter Tight', 'Inter', sans-serif;
+  line-height: 1.35;
+  margin: 1em 0 .45em;
+}
+.tutor-rich-text h1 { font-size: 1.3em; }
+.tutor-rich-text h2 { font-size: 1.2em; }
+.tutor-rich-text h3,
+.tutor-rich-text h4,
+.tutor-rich-text h5,
+.tutor-rich-text h6 { font-size: 1.08em; }
+.tutor-rich-text ul,
+.tutor-rich-text ol { margin: .35em 0 .85em; padding-left: 1.55em; }
+.tutor-rich-text li + li { margin-top: .28em; }
+.tutor-rich-text li::marker { color: #FFB45E; }
+.tutor-rich-text blockquote {
+  border-left: 3px solid rgba(255, 135, 61, .5);
+  color: #D6C6BD;
+  margin: .7em 0;
+  padding: .15em 0 .15em .9em;
+}
+.tutor-rich-text code {
+  background: rgba(255, 135, 61, .12);
+  border: 1px solid rgba(255, 135, 61, .16);
+  border-radius: 5px;
+  color: #FFD0AC;
+  font-family: 'Cascadia Code', Consolas, monospace;
+  font-size: .92em;
+  padding: .08em .32em;
+}
+.tutor-rich-text pre {
+  background: #100C09;
+  border: 1px solid rgba(255, 135, 61, .2);
+  border-radius: 10px;
+  margin: .65em 0 .85em;
+  max-width: 100%;
+  overflow: auto;
+  padding: .8em .95em;
+}
+.tutor-rich-text pre code {
+  background: transparent;
+  border: 0;
+  color: inherit;
+  display: block;
+  font-size: .9em;
+  padding: 0;
+  white-space: pre;
+  width: max-content;
+  min-width: 100%;
+}
+.tutor-rich-text hr {
+  border: 0;
+  border-top: 1px solid rgba(255, 135, 61, .22);
+  margin: .8em 0;
+}
+.tutor-rich-text .katex-display {
+  margin: .75em 0;
+  max-width: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding: .15em 0 .3em;
+}
+.tutor-rich-text .katex { font-size: 1.04em; }
+.tutor-rich-text .tutor-math-fallback {
+  color: #FFD0AC;
+  font-family: 'Cascadia Code', Consolas, monospace;
+  font-size: .97em;
+}
+.tutor-rich-text .tutor-math-fallback-block {
+  display: block;
+  margin: .55em 0;
+  text-align: center;
 }
 
 .tutor-source-badge {
@@ -3192,6 +3283,35 @@ body.nova-light .tutor-source-badge {
   color: #9C3A0F;
 }
 
+body.nova-light .tutor-rich-text h1,
+body.nova-light .tutor-rich-text h2,
+body.nova-light .tutor-rich-text h3,
+body.nova-light .tutor-rich-text h4,
+body.nova-light .tutor-rich-text h5,
+body.nova-light .tutor-rich-text h6,
+body.nova-light .tutor-rich-text code,
+body.nova-light .tutor-rich-text .tutor-math-fallback {
+  color: #8F3510;
+}
+
+body.nova-light .tutor-rich-text code {
+  background: #FFF3E8;
+  border-color: rgba(184, 74, 20, .18);
+}
+
+body.nova-light .tutor-rich-text pre {
+  background: #F6F2EA;
+  border-color: rgba(20, 20, 20, .12);
+}
+
+body.nova-light .tutor-rich-text blockquote {
+  color: #51473E;
+}
+
+body.nova-light .tutor-rich-text li::marker {
+  color: #B84A14;
+}
+
 /* Preserve pure-black #050505 scientific stage inside Light Mode, light transport controls underneath */
 body.nova-light .sim-stage-card {
   background: #FFFFFF;
@@ -3818,6 +3938,9 @@ body.nova-light .sim-transport .ws-btn-sm.primary {
 }
 
 @media (max-width: 600px) {
+  .tutor-msg { max-width: 96%; padding: 10px 12px; }
+  .tutor-rich-text .katex { font-size: .94em; }
+  .tutor-rich-text .katex-display { text-align: left; }
   .gamification-modal { width: calc(100vw - 16px); max-height: 94vh; border-radius: 14px; }
   .gamification-modal .nova-modal-head { padding: 13px 14px; }
   .gamification-tabs { padding: 7px 8px 0; gap: 0; }
