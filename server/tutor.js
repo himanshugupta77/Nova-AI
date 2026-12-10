@@ -80,6 +80,14 @@ function buildFallbackReply({ book, level, mode, question, liveInputs, liveMetri
   return `${book.title} — Study Guide:\n${levelText}\n\nKey equation/algorithm: ${edu.formula}\nLive run status${playbackNote}: ${metricsLine}\nTip for your next step: ${(edu.guidedExperiment?.steps || [])[0] || edu.challenge?.checkHint}${mistakeNote}`;
 }
 
+function tutorError(message, status, code, details = {}) {
+  const error = new Error(message);
+  error.status = status;
+  error.code = code;
+  Object.assign(error, details);
+  return error;
+}
+
 async function askTutor(body = {}) {
   const bookId = body.bookId || body.simId;
   const level = String(body.learningLevel || body.level || 'intermediate').toLowerCase();
@@ -93,19 +101,15 @@ async function askTutor(body = {}) {
   const playback = body.playback || null;
   const book = catalog.getById(bookId);
   if (!book) {
-    throw new Error(`Unknown simulation book: ${bookId}`);
+    throw tutorError(`Unknown simulation book: ${bookId}`, 400, 'UNKNOWN_SIMULATION_BOOK');
   }
 
   const apiKey = process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY.trim();
   if (!apiKey) {
-    return {
-      reply: buildFallbackReply({ book, level, mode, question, liveInputs, liveMetrics, quizContext, selectedAnnotation, playback }),
-      source: 'fallback',
-      model: 'nova-rule-tutor'
-    };
+    throw tutorError('Gemini is not configured for this deployment. Set GEMINI_API_KEY in the Production environment.', 503, 'GEMINI_NOT_CONFIGURED');
   }
 
-  const model = process.env.GEMINI_MODEL || 'gemini-2.5-flash';
+  const model = process.env.GEMINI_MODEL?.trim() || 'gemini-2.5-flash';
   const edu = book.edu || {};
   const systemPrompt = [
     `You are NOVA AI Tutor inside the interactive academic simulation "${book.title}" (${book.subjectName} — ${book.topicName}).`,
@@ -133,31 +137,61 @@ async function askTutor(body = {}) {
     parts: [{ text: question || `Please address mode "${mode}" for the live simulation state above.` }]
   });
 
+  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
+  let resp;
   try {
-    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
-    const resp = await fetch(endpoint, {
+    resp = await fetch(endpoint, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        'x-goog-api-key': apiKey
+      },
       body: JSON.stringify({
         systemInstruction: { parts: [{ text: systemPrompt }] },
         contents,
         generationConfig: { temperature: 0.4, maxOutputTokens: 600 }
       })
     });
-    if (!resp.ok) {
-      throw new Error(`Gemini HTTP ${resp.status}`);
-    }
-    const json = await resp.json();
-    const text = json?.candidates?.[0]?.content?.parts?.[0]?.text;
-    if (!text) throw new Error('Empty Gemini candidate');
-    return { reply: text, source: 'gemini', model };
-  } catch {
-    return {
-      reply: buildFallbackReply({ book, level, mode, question, liveInputs, liveMetrics, quizContext, selectedAnnotation, playback }),
-      source: 'fallback',
-      model: 'nova-rule-tutor'
-    };
+  } catch (cause) {
+    const networkType = cause?.name || 'NetworkError';
+    console.error('[Gemini] Request could not reach the provider.', { model, networkType });
+    throw tutorError('Could not reach the Gemini API. Check connectivity and try again.', 502, 'GEMINI_NETWORK_ERROR');
   }
+
+  let json;
+  try {
+    json = await resp.json();
+  } catch {
+    console.error('[Gemini] Provider returned an unreadable response.', { model, httpStatus: resp.status });
+    throw tutorError(`Gemini returned an unreadable response (HTTP ${resp.status}).`, 502, 'GEMINI_INVALID_RESPONSE');
+  }
+
+  if (!resp.ok) {
+    const providerError = json?.error || {};
+    const providerStatus = String(providerError.status || '');
+    const providerMessage = String(providerError.message || resp.statusText || 'Request rejected')
+      .replaceAll(apiKey, '[redacted]')
+      .slice(0, 500);
+    console.error('[Gemini] generateContent rejected.', {
+      model,
+      httpStatus: resp.status,
+      providerStatus,
+      providerCode: providerError.code || null,
+      message: providerMessage
+    });
+    const statusText = providerStatus ? ` (${providerStatus})` : '';
+    throw tutorError(`Gemini API rejected the request (HTTP ${resp.status}${statusText}): ${providerMessage}`, 502, 'GEMINI_API_ERROR', { providerStatus: resp.status });
+  }
+
+  const candidate = json?.candidates?.[0];
+  const text = candidate?.content?.parts?.find(part => typeof part.text === 'string')?.text;
+  if (!text) {
+    const reason = String(json?.promptFeedback?.blockReason || candidate?.finishReason || 'no text candidate');
+    console.error('[Gemini] Provider returned no text candidate.', { model, reason });
+    throw tutorError(`Gemini returned no text answer (${reason}).`, 502, 'GEMINI_EMPTY_RESPONSE');
+  }
+
+  return { reply: text, source: 'gemini', model };
 }
 
 module.exports = { askTutor };

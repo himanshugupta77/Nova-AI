@@ -1698,7 +1698,9 @@
         }
         const badge = m.source === 'gemini'
           ? '<div class="tutor-source-badge gemini">Gemini AI</div>'
-          : (m.source === 'fallback' ? '<div class="tutor-source-badge">Rule-Based Tutor Fallback (Set GEMINI_API_KEY)</div>' : '');
+          : (m.source === 'error'
+            ? '<div class="tutor-source-badge">Gemini API Error</div>'
+            : (m.source === 'fallback' ? '<div class="tutor-source-badge">Rule-Based Tutor Fallback</div>' : ''));
         return `<div class="tutor-msg ai">${badge}<div>${esc(m.text)}</div></div>`;
       }).join('');
       box.scrollTop = box.scrollHeight;
@@ -1756,18 +1758,24 @@
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(payload)
         });
-        if (!res.ok) throw new Error('HTTP ' + res.status);
-        const data = await res.json();
+        const data = await res.json().catch(() => null);
+        if (!res.ok) {
+          throw new Error(data?.error || `Tutor request failed (HTTP ${res.status}).`);
+        }
+        if (data?.source !== 'gemini' || typeof data.reply !== 'string' || !data.reply.trim()) {
+          throw new Error('The tutor endpoint did not return a Gemini-generated answer.');
+        }
         this.tutorMessages.push({
           role: 'ai',
-          source: data.source === 'gemini' ? 'gemini' : 'fallback',
-          text: data.reply || 'No tutor response available.'
+          source: 'gemini',
+          text: data.reply
         });
-      } catch (_) {
+      } catch (error) {
+        const message = error instanceof Error ? error.message : 'Unknown Gemini request error.';
         this.tutorMessages.push({
           role: 'ai',
-          source: 'fallback',
-          text: buildClientFallbackTutor(this.book, payload)
+          source: 'error',
+          text: message.startsWith('Gemini') ? message : `Gemini request failed: ${message}`
         });
       }
       this.renderTutorMessages();

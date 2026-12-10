@@ -416,7 +416,11 @@ function createApp() {
       const result = await askTutor(req.body || {});
       res.json(result);
     } catch (err) {
-      res.status(400).json({ error: err.message });
+      res.status(err.status || 400).json({
+        error: err.message || 'Tutor request failed.',
+        code: err.code || 'TUTOR_REQUEST_FAILED',
+        ...(err.providerStatus ? { providerStatus: err.providerStatus } : {})
+      });
     }
   });
 
